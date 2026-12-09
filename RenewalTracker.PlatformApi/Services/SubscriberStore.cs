@@ -277,10 +277,11 @@ WhatsAppOptIn = 1, UpdatedAt = SYSUTCDATETIME() WHERE SubscriberId = @id", new {
     private const int Pbkdf2Rounds = 210_000;
     private const string DummyHash = "pbkdf2$210000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
+
+    /// <summary>3-30 characters: letters, digits, dot, underscore, dash. Returns lower-case or null.</summary>
     [GeneratedRegex(@"^[a-z0-9][a-z0-9._-]{2,29}$")]
     private static partial Regex UsernameRule();
 
-    /// <summary>3-30 characters: letters, digits, dot, underscore, dash. Returns lower-case or null.</summary>
     public static string? CleanUsername(string? username)
     {
         var u = (username ?? string.Empty).Trim().ToLowerInvariant();
@@ -378,6 +379,19 @@ IF NOT EXISTS (SELECT 1 FROM dbo.WebsiteSubscribers WHERE Email = @email)
             new { ticket, passwordHash, username }, ct));
     }
 
+    /// <summary>Sign-up form submitted: saves name, email and phone exactly as typed, before any code. WhatsApp verification is separate.</summary>
+    public async Task SaveSignupContactAsync(int subscriberId, string name, string? whatsapp, CancellationToken ct)
+    {
+        await using var cn = Open();
+        await cn.ExecuteAsync(Cmd(@"
+UPDATE dbo.WebsiteSubscribers SET
+    Name = COALESCE(NULLIF(@name, N''), Name),
+    WhatsApp = COALESCE(@whatsapp, WhatsApp),
+    UpdatedAt = SYSUTCDATETIME()
+WHERE SubscriberId = @subscriberId;",
+            new { subscriberId, name, whatsapp }, ct));
+    }
+
     /// <summary>Email code right: email verified, password + username applied. A taken username is skipped (never blocks the account).</summary>
     public async Task<bool> ApplyAccountAsync(Challenge c, CancellationToken ct)
     {
@@ -391,9 +405,12 @@ UPDATE dbo.WebsiteSubscribers SET
     WhatsAppVerifiedAt = CASE WHEN @waOk = 1 THEN SYSUTCDATETIME() ELSE WhatsAppVerifiedAt END,
     PasswordHash = COALESCE(@hash, PasswordHash), PasswordSetAt = CASE WHEN @hash IS NULL THEN PasswordSetAt ELSE SYSUTCDATETIME() END,
     Username = CASE WHEN @username IS NOT NULL THEN @username ELSE Username END,
+    EmailOptIn = 1, WhatsAppOptIn = 1,
+    Status = 'Active', ActivatedAt = COALESCE(ActivatedAt, SYSUTCDATETIME()), UnsubscribedAt = NULL,
+    ConsentAt = SYSUTCDATETIME(), ConsentText = @consent,
     FailedLogins = 0, LockedUntil = NULL, UpdatedAt = SYSUTCDATETIME()
 WHERE SubscriberId = @id;",
-            new { id = c.SubscriberId, name = c.PendingName, whatsapp = c.PendingWhatsApp, waOk = c.WhatsAppCodeHash != null ? 1 : 0, hash = c.PendingPasswordHash, username = usernameOk ? c.PendingUsername : null }, ct));
+            new { id = c.SubscriberId, name = c.PendingName, whatsapp = c.PendingWhatsApp, waOk = c.WhatsAppCodeHash != null ? 1 : 0, hash = c.PendingPasswordHash, username = usernameOk ? c.PendingUsername : null, consent = ConsentWording }, ct));
         return c.PendingUsername == null || usernameOk;
     }
 
@@ -458,8 +475,8 @@ WHERE SubscriberId = (SELECT SubscriberId FROM dbo.SubscriberSessions WHERE Toke
         await cn.ExecuteAsync(Cmd(@"
 UPDATE dbo.WebsiteSubscribers SET Name = COALESCE(NULLIF(@name, N''), Name), Language = @language,
     EmailOptIn = @emailOptIn, WhatsAppOptIn = @whatsappOptIn,
-    Status = CASE WHEN @emailOptIn = 0 AND @whatsappOptIn = 0 THEN 'Unsubscribed' WHEN Status = 'Unsubscribed' THEN 'Active' ELSE Status END,
-    UnsubscribedAt = CASE WHEN @emailOptIn = 0 AND @whatsappOptIn = 0 THEN SYSUTCDATETIME() ELSE NULL END,
+    Status = CASE WHEN @emailOptIn = 1 AND EmailVerifiedAt IS NOT NULL THEN 'Active' ELSE Status END,
+    UnsubscribedAt = CASE WHEN @emailOptIn = 1 AND EmailVerifiedAt IS NOT NULL THEN NULL ELSE UnsubscribedAt END,
     EmailFailures = CASE WHEN @emailOptIn = 1 THEN 0 ELSE EmailFailures END,
     UpdatedAt = SYSUTCDATETIME()
 WHERE SubscriberId = @id;", new { id, name, language, emailOptIn, whatsappOptIn }, ct));
@@ -592,7 +609,7 @@ WhatsAppSent = @waSent, WhatsAppFailed = @waFailed, FinishedAt = SYSUTCDATETIME(
 
     // ------------------------------------------------------------------ Admin Panel
 
-    public async Task<object> ListAsync(string? search, string? status, int page, int pageSize, CancellationToken ct)
+    public async Task<object> ListAsync(string? search, string? status, string? channel, string? language, int page, int pageSize, CancellationToken ct)
     {
         page = Math.Max(1, page); pageSize = Math.Clamp(pageSize, 10, 200);
         await using var cn = Open();
@@ -600,15 +617,23 @@ WhatsAppSent = @waSent, WhatsAppFailed = @waFailed, FinishedAt = SYSUTCDATETIME(
         {
             search = string.IsNullOrWhiteSpace(search) ? null : "%" + search.Trim() + "%",
             status = string.IsNullOrWhiteSpace(status) ? null : status,
+            channel = channel == "email" || channel == "whatsapp" ? channel : null,
+            language = language == "en" || language == "ar" ? language : null,
             skip = (page - 1) * pageSize, take = pageSize,
         };
         using var multi = await cn.QueryMultipleAsync(Cmd($@"
 SELECT {Columns} FROM dbo.WebsiteSubscribers
 WHERE (@status IS NULL OR Status = @status) AND (@search IS NULL OR Name LIKE @search OR Email LIKE @search OR WhatsApp LIKE @search)
+  AND (@language IS NULL OR Language = @language)
+  AND (@channel IS NULL OR (@channel = 'email' AND EmailOptIn = 1 AND EmailVerifiedAt IS NOT NULL)
+                        OR (@channel = 'whatsapp' AND WhatsAppOptIn = 1 AND WhatsAppVerifiedAt IS NOT NULL))
 ORDER BY CreatedAt DESC, SubscriberId DESC OFFSET @skip ROWS FETCH NEXT @take ROWS ONLY;
 
 SELECT COUNT(*) FROM dbo.WebsiteSubscribers
-WHERE (@status IS NULL OR Status = @status) AND (@search IS NULL OR Name LIKE @search OR Email LIKE @search OR WhatsApp LIKE @search);
+WHERE (@status IS NULL OR Status = @status) AND (@search IS NULL OR Name LIKE @search OR Email LIKE @search OR WhatsApp LIKE @search)
+  AND (@language IS NULL OR Language = @language)
+  AND (@channel IS NULL OR (@channel = 'email' AND EmailOptIn = 1 AND EmailVerifiedAt IS NOT NULL)
+                        OR (@channel = 'whatsapp' AND WhatsAppOptIn = 1 AND WhatsAppVerifiedAt IS NOT NULL));
 
 SELECT
     SUM(CASE WHEN Status = 'Active' THEN 1 ELSE 0 END) AS Active,

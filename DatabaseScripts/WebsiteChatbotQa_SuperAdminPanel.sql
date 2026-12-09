@@ -103,7 +103,7 @@ WHERE NOT EXISTS (SELECT 1 FROM dbo.WebsiteChatbotQa q WHERE q.Question = s.Ques
 GO
 
 /* 3. MENU - Website Leads > Chatbot Q&A -------------------------------------------------- */
-DECLARE @Email NVARCHAR(256) = N'your-admin-login@example.com';   -- <- set your Admin Panel login
+DECLARE @Email NVARCHAR(256) = N'administrator@blisspointgroup.com';   -- <- set your Admin Panel login
 DECLARE @Now DATETIME2(0) = SYSUTCDATETIME();
 
 DECLARE @Parent INT = (SELECT ModuleId FROM dbo.Modules WHERE ModuleCode = 'WEBSITE');

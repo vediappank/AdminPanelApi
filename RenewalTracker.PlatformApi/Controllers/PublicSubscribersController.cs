@@ -273,6 +273,7 @@ public class PublicSubscribersController : ControllerBase
         }
 
         var person = await _store.EnsureAccountAsync(email, name, language, req.Source, ct);
+        await _store.SaveSignupContactAsync(person.SubscriberId, name, whatsapp, ct);
         if (await _store.ChallengesLastHourAsync(person.SubscriberId, ct) >= SubscriberStore.MaxChallengesPerPersonPerHour) return TooMany();
         var c = await _store.CreateChallengeAsync(person.SubscriberId, "account", emailCode: true, whatsappCode: needWa, name, whatsapp, language, Ip, ct);
         await _store.SetChallengePendingAsync(c.Ticket, null, username, ct);

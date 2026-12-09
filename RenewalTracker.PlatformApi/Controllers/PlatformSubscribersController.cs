@@ -8,7 +8,7 @@ namespace RenewalTracker.PlatformApi.Controllers;
 
 /// <summary>
 /// Admin Panel > Website Leads > Subscribers (module WEBSITE_SUBSCRIBERS):
-///   GET    api/platform/subscribers?search=&amp;status=&amp;page=&amp;pageSize=   list + counts
+///   GET    api/platform/subscribers?search=&amp;status=&amp;channel=&amp;language=&amp;page=&amp;pageSize=   list + counts
 ///   GET    api/platform/subscribers/overview                         setup status, next automatic message, recent sends
 ///   GET    api/platform/subscribers/export                           CSV of everyone
 ///   POST   api/platform/subscribers/{id}/unsubscribe                 stop all messages to this person
@@ -41,8 +41,8 @@ public class PlatformSubscribersController : ControllerBase
     public sealed record PostSettingRequest(bool SendToSubscribers);
 
     [HttpGet]
-    public async Task<IActionResult> List([FromQuery] string? search, [FromQuery] string? status, [FromQuery] int page = 1, [FromQuery] int pageSize = 25,
-        CancellationToken ct = default) => Ok(await _store.ListAsync(search, status, page, pageSize, ct));
+    public async Task<IActionResult> List([FromQuery] string? search, [FromQuery] string? status, [FromQuery] string? channel, [FromQuery] string? language, [FromQuery] int page = 1, [FromQuery] int pageSize = 25,
+        CancellationToken ct = default) => Ok(await _store.ListAsync(search, status, channel, language, page, pageSize, ct));
 
     [HttpGet("overview")]
     public async Task<IActionResult> Overview(CancellationToken ct)

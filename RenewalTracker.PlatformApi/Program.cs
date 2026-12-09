@@ -276,6 +276,9 @@ static void ConfigureApplicationServices(WebApplicationBuilder builder)
 
     builder.Services.AddSingleton<ApiDiagnostics>();
 
+    // Admin Panel > Website Leads > Rewards: calls the Rewards API with the admin key kept on the server
+    builder.Services.AddHttpClient("RewardsAdmin", client => client.Timeout = TimeSpan.FromSeconds(20));
+
     builder.Services.AddHttpClient(
         DeploymentTracker.HttpClientName,
         client => client.Timeout = TimeSpan.FromSeconds(10));
@@ -287,6 +290,7 @@ static void ConfigureApplicationServices(WebApplicationBuilder builder)
     builder.Services.AddSingleton<SubscriberStore>();
     builder.Services.AddSingleton<SubscriberMessenger>();
     builder.Services.AddSingleton<ChatLeadStore>();
+    builder.Services.AddSingleton<ChatHistoryStore>();
     builder.Services.AddSingleton<NewsletterWorker>();
     builder.Services.AddHostedService(serviceProvider =>
         serviceProvider.GetRequiredService<NewsletterWorker>());
