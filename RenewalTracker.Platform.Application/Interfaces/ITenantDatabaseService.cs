@@ -38,6 +38,12 @@ public interface ITenantDatabaseService
     /// <summary>Re-runs every MasterData script (they must be safe to run twice).</summary>
     Task<TenantDatabaseRunResult> ReseedAsync(int tenantId, CancellationToken ct = default);
 
+    /// <summary>Runs one named Schema or MasterData script on this tenant right now, regardless of whether it is
+    /// already marked applied or has since changed - the manual override for exactly the "changed after it ran"
+    /// situation the normal automatic run intentionally never re-applies on its own. The script must still be in
+    /// TenantDatabase/{kind}/; it is matched by file name only, never run from anywhere else or with other content.</summary>
+    Task<TenantDatabaseRunResult> RunScriptAsync(int tenantId, string kind, string scriptName, CancellationToken ct = default);
+
     /// <summary>Full COPY_ONLY backup of the tenant database.</summary>
     Task<TenantDatabaseRunResult> BackupAsync(int tenantId, CancellationToken ct = default);
 
@@ -73,7 +79,28 @@ public interface ITenantDatabaseService
     /// <summary>Read-only: what the tenant database should have (from the scripts and the template list)
     /// against what it actually has - for the Control Center "Provisioning details" screen.</summary>
     Task<TenantDatabaseProgress?> GetProgressAsync(int tenantId, CancellationToken ct = default);
+
+    /// <summary>The company's branches (head office + sub-branches) read from its own database (dbo.Branches). Available = false with a Message while the database is not ready or the branches script has not reached it.</summary>
+    Task<TenantBranches> GetBranchesAsync(int tenantId, CancellationToken ct = default);
+
+    /// <summary>Adds (branchId null) or edits a branch in the company's database. FirstUser (new branches, or a branch without users) is created as a Business Panel user of that branch and registered in the login directory.</summary>
+    Task<TenantDatabaseRunResult> SaveBranchAsync(int tenantId, int? branchId, TenantBranchSave save, TenantOwnerLogin? firstUser, CancellationToken ct = default);
 }
+
+/// <summary>One branch of a company. Users = Business Panel users placed in it; FirstUser* = its earliest user.</summary>
+public record TenantBranchInfo(int BranchId, string Code, string Name, bool IsHeadOffice, string? Phone, string? Email, string? Address, string? TrackerPrefix, bool IsActive, int Users, string? FirstUserName, string? FirstUserEmail, List<TenantBranchUser>? UserList = null, List<TenantBranchEmployee>? EmployeeList = null);
+
+/// <summary>A Business Panel user placed in a branch (read from the company's dbo.Users); AllBranches = head-office user who sees every branch.</summary>
+public record TenantBranchUser(int UserId, string Name, string Email, string? RoleName, string Status, bool AllBranches, DateTime? CreatedDate);
+/// <summary>An employee of a branch (the Employees list of that company, not a login).</summary>
+public record TenantBranchEmployee(int EmployeeId, string? Code, string Name, string? JobTitle, string? Department, string? RoleName, string? Mobile, string? Email, bool IsActive, DateTime? JoinDate, int? UserId = null);
+
+/// <summary>Branches of a company, or why they cannot be shown.</summary>
+public record TenantBranches(bool Available, string? Message, List<TenantBranchInfo> Branches);
+
+/// <summary>Fields of a branch entered in the Admin Panel. IsActive null = keep.</summary>
+public record TenantBranchSave(string? Code, string? Name, string? Phone, string? Email, string? Address, string? TrackerPrefix, bool? IsActive);
+
 
 public record TenantDatabaseRunResult(bool Success, string Message);
 

@@ -25,6 +25,9 @@ public class PaymentDto
 
     /// <summary>TenantCode + 4-digit sequence, shared by every payment for this tenant on the same day - see Payment.cs / PlatformBillingController.ResolveInvoiceNoAsync. Null for pre-invoice-numbering rows.</summary>
     public string? InvoiceNo { get; set; }
+
+    /// <summary>Bank transfer reference / cheque number / card transaction id the operator entered, if any.</summary>
+    public string? ReferenceNo { get; set; }
 }
 
 /// <summary>
@@ -37,6 +40,9 @@ public class RecordQuotationPaymentDto
 {
     public decimal Amount { get; set; }
     public string Method { get; set; } = "Bank Transfer";
+
+    /// <summary>Optional: bank transfer reference, cheque number, or card transaction id.</summary>
+    public string? ReferenceNo { get; set; }
 }
 
 /// <summary>
@@ -49,6 +55,9 @@ public class RecordLicensePaymentDto
 {
     public decimal Amount { get; set; }
     public string Method { get; set; } = "Bank Transfer";
+
+    /// <summary>Optional: bank transfer reference, cheque number, or card transaction id.</summary>
+    public string? ReferenceNo { get; set; }
 }
 
 /// <summary>

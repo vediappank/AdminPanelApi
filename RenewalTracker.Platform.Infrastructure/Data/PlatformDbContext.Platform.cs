@@ -49,6 +49,7 @@ public partial class PlatformDbContext
     public DbSet<TenantMenuItem> TenantMenuItems { get; set; } = null!;
     public DbSet<TenantMenuAssignment> TenantMenuAssignments { get; set; } = null!;
     public DbSet<TenantDatabase> TenantDatabases { get; set; } = null!;
+    public DbSet<TenantDatabaseOperationLog> TenantDatabaseOperationLogs { get; set; } = null!;
     public DbSet<PlatformRole> PlatformRoles { get; set; } = null!;
     public DbSet<PlatformRoleModule> PlatformRoleModules { get; set; } = null!;
     public DbSet<SubscriptionPlan> SubscriptionPlans { get; set; } = null!;
@@ -416,6 +417,16 @@ public partial class PlatformDbContext
             b.HasIndex(x => x.TenantId).IsUnique();
             b.HasIndex(x => x.DatabaseName).IsUnique();
             b.Property(x => x.CreatedDate).HasDefaultValueSql("SYSUTCDATETIME()");
+            b.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Cascade);
+        });
+
+        // dbo.TenantDatabaseOperationLogs - history of Migrate/Seed/Backup/Verify/RunScript/DatabaseOptions
+        // actions per tenant, written by PlatformTenantControlController.RunAsync.
+        modelBuilder.Entity<TenantDatabaseOperationLog>(b =>
+        {
+            b.ToTable("TenantDatabaseOperationLogs");
+            b.HasIndex(x => new { x.TenantId, x.PerformedDate });
+            b.Property(x => x.PerformedDate).HasDefaultValueSql("SYSUTCDATETIME()");
             b.HasOne<Tenant>().WithMany().HasForeignKey(x => x.TenantId).OnDelete(DeleteBehavior.Cascade);
         });
     }

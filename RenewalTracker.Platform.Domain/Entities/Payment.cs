@@ -122,6 +122,12 @@ public class Payment
     /// </summary>
     [MaxLength(60)]
     public string? InvoiceNo { get; set; }
+
+    /// <summary>Free-text reference the operator enters when recording the payment - a bank transfer
+    /// reference, cheque number, or card transaction id, so it can be matched against a bank statement
+    /// or receipt later. Optional (Cash payments usually have none); never required by the API.</summary>
+    [MaxLength(200)]
+    public string? ReferenceNo { get; set; }
 }
 
 /// <summary>

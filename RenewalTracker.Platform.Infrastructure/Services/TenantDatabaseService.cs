@@ -752,6 +752,12 @@ WHEN NOT MATCHED THEN INSERT (TenantId, StepNo, StepName, StartedDate, Completed
         @"\bCREATE\s+(?:OR\s+ALTER\s+)?(TABLE|VIEW|PROCEDURE|PROC|FUNCTION|TRIGGER)\s+(?:\[?dbo\]?\s*\.\s*)?\[?([A-Za-z0-9_]+)\]?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    /// <summary>A later script can retire an object an earlier one created (e.g. 008_Remove_Customer_Activity.sql
+    /// dropping what 005_Customer_Management.sql made) - matched so GetProgressAsync stops expecting it forever.</summary>
+    private static readonly Regex DropObject = new(
+        @"\bDROP\s+(TABLE|VIEW|PROCEDURE|PROC|FUNCTION|TRIGGER)\s+(?:IF\s+EXISTS\s+)?(?:\[?dbo\]?\s*\.\s*)?\[?([A-Za-z0-9_]+)\]?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     public async Task<TenantDatabaseProgress?> GetProgressAsync(int tenantId, CancellationToken ct = default)
     {
         if (!await _db.Tenants.AnyAsync(t => t.TenantId == tenantId, ct)) return null;
@@ -764,13 +770,22 @@ WHEN NOT MATCHED THEN INSERT (TenantId, StepNo, StepName, StartedDate, Completed
         foreach (var file in ScriptFiles("Schema"))
         {
             var text = StripComments(await File.ReadAllTextAsync(file, ct));
-            foreach (Match m in CreateObject.Matches(text))
+            // A DROP can retire what an earlier CREATE (same file or an earlier-numbered one) expected - e.g.
+            // 008_Remove_Customer_Activity.sql dropping what 005_Customer_Management.sql made. Processed in the
+            // order they appear (not creates-then-drops), since many scripts DROP-then-CREATE the same object in
+            // place (the usual way to "ALTER" a function/view/trigger here) and that net effect must still expect it.
+            var ops = CreateObject.Matches(text).Cast<Match>().Select(m => (m.Index, Create: true, m))
+                .Concat(DropObject.Matches(text).Cast<Match>().Select(m => (m.Index, Create: false, m)))
+                .OrderBy(o => o.Index);
+            foreach (var (_, isCreate, m) in ops)
             {
                 var type = m.Groups[1].Value.ToUpperInvariant() switch
                 {
                     "TABLE" => "Table", "VIEW" => "View", "FUNCTION" => "Function", "TRIGGER" => "Trigger", _ => "Procedure",
                 };
-                expected.TryAdd(m.Groups[2].Value, type);
+                var name = m.Groups[2].Value;
+                if (isCreate) expected[name] = type;
+                else if (expected.TryGetValue(name, out var existingType) && existingType == type) expected.Remove(name);
             }
         }
 
@@ -1105,6 +1120,56 @@ WHERE t.schema_id = 1 GROUP BY t.name;";
         return new ScriptRun(applied, last, warnings);
     }
 
+    /// <summary>Manual override: runs one named Schema or MasterData script right now, whatever dbo.SchemaVersions
+    /// currently says about it (already applied, changed since, or never seen) - and then marks it applied with
+    /// today's checksum. This is the escape hatch for the "changed after it ran - add a new numbered script
+    /// instead" situation: once the new script exists, this lets an operator apply it to one tenant on demand
+    /// rather than waiting for that tenant's next unrelated migrate/provisioning run. The name is matched against
+    /// the files TenantDatabase/{kind}/ actually has on disk - nothing is ever run from a name alone.</summary>
+    public async Task<TenantDatabaseRunResult> RunScriptAsync(int tenantId, string kind, string scriptName, CancellationToken ct = default)
+    {
+        if (kind != "Schema" && kind != "MasterData") return new(false, $"Unknown script folder '{kind}'.");
+
+        var reg = await _db.TenantDatabases.AsNoTracking().FirstOrDefaultAsync(r => r.TenantId == tenantId, ct);
+        if (reg == null) return new(false, "This tenant's database is not set up yet.");
+
+        var file = ScriptFiles(kind).FirstOrDefault(f => string.Equals(Path.GetFileName(f), scriptName, StringComparison.OrdinalIgnoreCase));
+        if (file == null) return new(false, $"{kind}/{scriptName} was not found under TenantDatabase/{kind}/.");
+
+        var name = Path.GetFileName(file);
+        var sql = await File.ReadAllTextAsync(file, ct);
+        var checksum = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sql)));
+
+        await using var conn = new SqlConnection(TenantConnection(reg));
+        await conn.OpenAsync(ct);
+        var serverMajor = ServerMajorVersion(conn);
+
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
+        try
+        {
+            foreach (var batch in GoSplitter.Split(ForServerVersion(sql, serverMajor)).Select(b => b.Trim()).Where(b => b.Length > 0))
+            {
+                await using var cmd = new SqlCommand(batch, conn, tx) { CommandTimeout = 600 };
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+            await using var mark = new SqlCommand(
+                "MERGE dbo.SchemaVersions AS t USING (SELECT @n AS ScriptName) AS s ON t.ScriptName = s.ScriptName " +
+                "WHEN MATCHED THEN UPDATE SET Checksum = @c, Kind = @k, AppliedDate = SYSUTCDATETIME() " +
+                "WHEN NOT MATCHED THEN INSERT (ScriptName, Kind, Checksum, AppliedDate) VALUES (@n, @k, @c, SYSUTCDATETIME());", conn, tx);
+            mark.Parameters.AddWithValue("@n", name);
+            mark.Parameters.AddWithValue("@k", kind);
+            mark.Parameters.AddWithValue("@c", checksum);
+            await mark.ExecuteNonQueryAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            await tx.RollbackAsync(ct);
+            return new(false, $"{kind}/{name} failed: {ex.Message}");
+        }
+        return new(true, $"{kind}/{name} ran and is marked applied.");
+    }
+
     // ------------------------------------------------------------------ menus & role
 
     private sealed record StepResult(bool Changed, string Detail, List<string> Warnings);
@@ -1367,6 +1432,253 @@ SELECT (SELECT RoleName FROM dbo.Roles WHERE RoleId = @roleId), @removed + @upda
         return new StepResult(changes > 0, $"{name}: full rights on {count} menus", new List<string>());
     }
 
+    // ------------------------------------------------------------------ branches
+
+    private static readonly Regex ValidBranchCode = new(@"^[A-Za-z0-9_\-]{1,20}$", RegexOptions.Compiled);
+    private static readonly Regex SimpleEmail = new(@"^[^@\s]+@[^@\s]+\.[^@\s]+$", RegexOptions.Compiled);
+    private const string BranchesPending = "The branches script has not reached this database yet. Run \"Update database\" on the Database tab, or wait for the next automatic run (about 10 minutes).";
+
+    public async Task<TenantBranches> GetBranchesAsync(int tenantId, CancellationToken ct = default)
+    {
+        var (reg, unavailable) = await BrandingDatabaseAsync(tenantId, ct);
+        if (reg == null) return new TenantBranches(false, unavailable, new());
+        try
+        {
+            await using var conn = new SqlConnection(TenantConnection(reg));
+            await conn.OpenAsync(ct);
+            await using var cmd = new SqlCommand(@"
+SELECT b.BranchId, b.Code, b.Name, b.IsHeadOffice, b.Phone, b.Email, b.Address, b.TrackerPrefix, b.IsActive,
+       (SELECT COUNT(1) FROM dbo.Users u WHERE u.BranchId = b.BranchId),
+       (SELECT TOP (1) LTRIM(RTRIM(u.FirstName + N' ' + ISNULL(u.LastName, N''))) FROM dbo.Users u WHERE u.BranchId = b.BranchId ORDER BY u.UserId),
+       (SELECT TOP (1) u.Email FROM dbo.Users u WHERE u.BranchId = b.BranchId ORDER BY u.UserId)
+FROM dbo.Branches b
+ORDER BY b.IsHeadOffice DESC, b.Name;", conn);
+            var list = new List<TenantBranchInfo>();
+            await using (var r = await cmd.ExecuteReaderAsync(ct))
+            {
+                while (await r.ReadAsync(ct))
+                    list.Add(new TenantBranchInfo(r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetBoolean(3),
+                        r.IsDBNull(4) ? null : r.GetString(4), r.IsDBNull(5) ? null : r.GetString(5), r.IsDBNull(6) ? null : r.GetString(6),
+                        r.IsDBNull(7) ? null : r.GetString(7), r.GetBoolean(8), r.GetInt32(9),
+                        r.IsDBNull(10) ? null : r.GetString(10), r.IsDBNull(11) ? null : r.GetString(11)));
+            }
+
+            // The users of every branch (for the nested Users table in the Control Center).
+            var usersByBranch = new Dictionary<int, List<TenantBranchUser>>();
+            await using (var uc = new SqlCommand(@"
+SELECT u.BranchId, u.UserId, LTRIM(RTRIM(u.FirstName + N' ' + ISNULL(u.LastName, N''))), u.Email, r.RoleName, u.Status, u.AllBranches, u.CreatedDate
+FROM dbo.Users u
+LEFT JOIN dbo.Roles r ON r.RoleId = u.RoleId
+WHERE u.BranchId IS NOT NULL
+ORDER BY u.UserId;", conn))
+            await using (var ur = await uc.ExecuteReaderAsync(ct))
+            {
+                while (await ur.ReadAsync(ct))
+                {
+                    var bid = ur.GetInt32(0);
+                    if (!usersByBranch.TryGetValue(bid, out var bucket)) usersByBranch[bid] = bucket = new List<TenantBranchUser>();
+                    bucket.Add(new TenantBranchUser(ur.GetInt32(1), ur.GetString(2), ur.GetString(3),
+                        ur.IsDBNull(4) ? null : ur.GetString(4), ur.GetString(5), ur.GetBoolean(6),
+                        ur.IsDBNull(7) ? null : ur.GetDateTime(7)));
+                }
+            }
+            // The employees of every branch (needs script 032; without it the lists stay empty).
+            var employeesByBranch = new Dictionary<int, List<TenantBranchEmployee>>();
+            try
+            {
+                await using var ec = new SqlCommand(@"
+SELECT e.BranchId, e.EmployeeId, e.EmployeeCode, e.FullName, e.JobTitle, e.Department, r.RoleName, e.Mobile, e.Email, e.IsActive, e.JoinDate, e.UserId
+FROM dbo.Employees e
+LEFT JOIN dbo.Roles r ON r.RoleId = e.RoleId
+WHERE e.BranchId IS NOT NULL
+ORDER BY e.EmployeeId;", conn);
+                await using var er = await ec.ExecuteReaderAsync(ct);
+                while (await er.ReadAsync(ct))
+                {
+                    var bid = er.GetInt32(0);
+                    if (!employeesByBranch.TryGetValue(bid, out var bucket)) employeesByBranch[bid] = bucket = new List<TenantBranchEmployee>();
+                    bucket.Add(new TenantBranchEmployee(er.GetInt32(1), er.IsDBNull(2) ? null : er.GetString(2), er.GetString(3),
+                        er.IsDBNull(4) ? null : er.GetString(4), er.IsDBNull(5) ? null : er.GetString(5), er.IsDBNull(6) ? null : er.GetString(6),
+                        er.IsDBNull(7) ? null : er.GetString(7), er.IsDBNull(8) ? null : er.GetString(8), er.GetBoolean(9),
+                        er.IsDBNull(10) ? null : er.GetDateTime(10), er.IsDBNull(11) ? null : er.GetInt32(11)));
+                }
+            }
+            catch (SqlException ex) when (ex.Number is 207 or 208) { /* employees-branch script not run yet */ }
+            list = list.Select(b => b with
+            {
+                UserList = usersByBranch.TryGetValue(b.BranchId, out var us) ? us : new List<TenantBranchUser>(),
+                EmployeeList = employeesByBranch.TryGetValue(b.BranchId, out var es) ? es : new List<TenantBranchEmployee>()
+            }).ToList();
+            return new TenantBranches(true, null, list);
+        }
+        catch (SqlException ex) when (ex.Number is 208 or 207) { return new TenantBranches(false, BranchesPending, new()); }
+        catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+        {
+            _logger.LogWarning(ex, "Branches of tenant {TenantId} could not be read", tenantId);
+            return new TenantBranches(false, $"{reg.DatabaseName} cannot be opened: {ex.Message}", new());
+        }
+    }
+
+    public async Task<TenantDatabaseRunResult> SaveBranchAsync(int tenantId, int? branchId, TenantBranchSave save, TenantOwnerLogin? firstUser, CancellationToken ct = default)
+    {
+        var tenant = await _db.Tenants.AsNoTracking().FirstOrDefaultAsync(t => t.TenantId == tenantId, ct);
+        if (tenant == null) return new(false, "Tenant not found.");
+        var code = (save.Code ?? string.Empty).Trim().ToUpperInvariant();
+        var name = (save.Name ?? string.Empty).Trim();
+        if (!ValidBranchCode.IsMatch(code)) return new(false, "Branch code: 1 to 20 letters, digits, - or _.");
+        if (name.Length is < 1 or > 150) return new(false, "Enter the branch name (up to 150 characters).");
+        if (!string.IsNullOrWhiteSpace(save.Email) && !SimpleEmail.IsMatch(save.Email.Trim())) return new(false, "The branch e-mail is not a valid address.");
+        string? userEmail = null;
+        if (firstUser != null)
+        {
+            userEmail = (firstUser.Email ?? string.Empty).Trim().ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(firstUser.FirstName)) return new(false, "Enter the first name of the branch's first user.");
+            if (!SimpleEmail.IsMatch(userEmail)) return new(false, "The first user's e-mail is not a valid address.");
+            if ((firstUser.Password ?? string.Empty).Length < 8) return new(false, "The first user's password needs at least 8 characters.");
+        }
+        var (reg, unavailable) = await BrandingDatabaseAsync(tenantId, ct);
+        if (reg == null) return new(false, unavailable ?? "This tenant has no database yet.");
+
+        // The e-mail must not belong to another company in the login directory.
+        if (userEmail != null)
+        {
+            try
+            {
+                await using var baseConn = new SqlConnection(BaseConnectionString);
+                await baseConn.OpenAsync(ct);
+                await using var chk = new SqlCommand("IF OBJECT_ID(N'dbo.TenantUsers', N'U') IS NULL SELECT CAST(NULL AS INT) ELSE SELECT TenantId FROM dbo.TenantUsers WHERE Email = @e", baseConn);
+                chk.Parameters.AddWithValue("@e", userEmail);
+                var owner = await chk.ExecuteScalarAsync(ct);
+                if (owner is int ownerTenant && ownerTenant != tenantId)
+                    return new(false, $"{userEmail} is already used by another company's login. Use a different e-mail.");
+            }
+            catch (SqlException ex)
+            {
+                _logger.LogWarning(ex, "Tenant {TenantId}: login directory check failed", tenantId);
+                return new(false, $"The login directory could not be checked: {ex.Message}");
+            }
+        }
+
+        var registered = false;
+        try
+        {
+            await using var conn = new SqlConnection(TenantConnection(reg));
+            await conn.OpenAsync(ct);
+            await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
+
+            int id;
+            bool isHead;
+            if (branchId is null)
+            {
+                await using var ins = new SqlCommand(@"
+IF EXISTS (SELECT 1 FROM dbo.Branches WHERE Code = @code) BEGIN SELECT -1; RETURN; END;
+INSERT dbo.Branches (Code, Name, IsHeadOffice, Phone, Email, Address, TrackerPrefix, IsActive)
+VALUES (@code, @name, 0, @phone, @email, @address, @prefix, COALESCE(@active, 1));
+SELECT CAST(SCOPE_IDENTITY() AS INT);", conn, tx);
+                BindBranch(ins, code, name, save);
+                id = Convert.ToInt32(await ins.ExecuteScalarAsync(ct));
+                if (id < 0) { await tx.RollbackAsync(ct); return new(false, $"A branch with code {code} already exists."); }
+                isHead = false;
+            }
+            else
+            {
+                id = branchId.Value;
+                await using var upd = new SqlCommand(@"
+IF NOT EXISTS (SELECT 1 FROM dbo.Branches WHERE BranchId = @id) BEGIN SELECT -1, CAST(0 AS BIT); RETURN; END;
+IF EXISTS (SELECT 1 FROM dbo.Branches WHERE Code = @code AND BranchId <> @id) BEGIN SELECT -2, CAST(0 AS BIT); RETURN; END;
+IF @active = 0 AND EXISTS (SELECT 1 FROM dbo.Branches WHERE BranchId = @id AND IsHeadOffice = 1) BEGIN SELECT -3, CAST(1 AS BIT); RETURN; END;
+UPDATE dbo.Branches
+SET Code = CASE WHEN IsHeadOffice = 1 THEN Code ELSE @code END, Name = @name, Phone = @phone, Email = @email, Address = @address,
+    TrackerPrefix = @prefix, IsActive = COALESCE(@active, IsActive), ModifiedDate = SYSUTCDATETIME()
+WHERE BranchId = @id;
+SELECT @id, IsHeadOffice FROM dbo.Branches WHERE BranchId = @id;", conn, tx);
+                BindBranch(upd, code, name, save);
+                upd.Parameters.AddWithValue("@id", id);
+                int status;
+                await using (var r = await upd.ExecuteReaderAsync(ct))
+                {
+                    await r.ReadAsync(ct);
+                    status = r.GetInt32(0);
+                    isHead = r.GetBoolean(1);
+                }
+                if (status < 0)
+                {
+                    await tx.RollbackAsync(ct);
+                    return new(false, status == -1 ? "Branch not found." : status == -2 ? $"A branch with code {code} already exists." : "Head Office cannot be deactivated.");
+                }
+            }
+
+            if (firstUser != null)
+            {
+                await using var usr = new SqlCommand("SET NOCOUNT ON;" + PickAdminRoleSql + @"
+IF EXISTS (SELECT 1 FROM dbo.Users WHERE Email = @email) BEGIN SELECT -1; RETURN; END;
+INSERT dbo.Users (FirstName, LastName, Email, PasswordHash, Status, RoleId, BranchId, AllBranches, CreatedDate)
+VALUES (@first, @last, @email, @hash, N'Active', @roleId, @branch, @all, SYSUTCDATETIME());
+SELECT CAST(SCOPE_IDENTITY() AS INT);", conn, tx);
+                usr.Parameters.AddWithValue("@first", firstUser.FirstName.Trim());
+                usr.Parameters.AddWithValue("@last", (object?)Clean(firstUser.LastName) ?? DBNull.Value);
+                usr.Parameters.AddWithValue("@email", userEmail!);
+                usr.Parameters.AddWithValue("@hash", BCrypt.Net.BCrypt.HashPassword(firstUser.Password));   // same hashing as the Business Panel login
+                usr.Parameters.AddWithValue("@branch", id);
+                usr.Parameters.AddWithValue("@all", isHead);   // only the head office's user sees all branches
+                if (Convert.ToInt32(await usr.ExecuteScalarAsync(ct)) < 0)
+                {
+                    await tx.RollbackAsync(ct);
+                    return new(false, $"{userEmail} is already a user of this company.");
+                }
+            }
+            await tx.CommitAsync(ct);
+
+            if (userEmail != null)
+            {
+                try
+                {
+                    await using var baseConn = new SqlConnection(BaseConnectionString);
+                    await baseConn.OpenAsync(ct);
+                    await using var dir = new SqlCommand(@"
+IF OBJECT_ID(N'dbo.TenantUsers', N'U') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dbo.TenantUsers WHERE Email = @e)
+    INSERT dbo.TenantUsers (Email, TenantId) VALUES (@e, @t);", baseConn);
+                    dir.Parameters.AddWithValue("@e", userEmail);
+                    dir.Parameters.AddWithValue("@t", tenantId);
+                    await dir.ExecuteNonQueryAsync(ct);
+                    registered = true;
+                }
+                catch (SqlException ex)
+                {
+                    // the user exists but cannot find its company at login - take it back so the form can be saved again
+                    _logger.LogWarning(ex, "Tenant {TenantId}: first user {Email} not written to the login directory", tenantId, userEmail);
+                    await using var undo = new SqlConnection(TenantConnection(reg));
+                    await undo.OpenAsync(ct);
+                    await using var del = new SqlCommand("DELETE dbo.Users WHERE Email = @e AND BranchId = @b", undo);
+                    del.Parameters.AddWithValue("@e", userEmail);
+                    del.Parameters.AddWithValue("@b", id);
+                    await del.ExecuteNonQueryAsync(ct);
+                    return new(false, $"The login directory could not be updated, so the user was not created: {ex.Message}");
+                }
+            }
+            return new(true, firstUser != null
+                ? $"Saved {name}. {userEmail} can now sign in to the Business Panel and sees only this branch{(isHead ? " - and all other branches" : string.Empty)}."
+                : $"Saved {name}.");
+        }
+        catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+        {
+            _logger.LogWarning(ex, "Branch of tenant {TenantId} could not be saved (directory entry written: {Registered})", tenantId, registered);
+            if (ex is SqlException { Number: 208 or 207 }) return new(false, BranchesPending);
+            return new(false, $"Could not save in {reg.DatabaseName}: {ex.Message}");
+        }
+    }
+
+    private static void BindBranch(SqlCommand cmd, string code, string name, TenantBranchSave save)
+    {
+        cmd.Parameters.AddWithValue("@code", code);
+        cmd.Parameters.AddWithValue("@name", name);
+        cmd.Parameters.AddWithValue("@phone", (object?)Clean(save.Phone) ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@email", (object?)Clean(save.Email) ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@address", (object?)Clean(save.Address) ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@prefix", (object?)Clean(save.TrackerPrefix) ?? DBNull.Value);
+        cmd.Parameters.Add("@active", System.Data.SqlDbType.Bit).Value = (object?)save.IsActive ?? DBNull.Value;
+    }
+
     // ------------------------------------------------------------------ owner
 
     /// <summary>
@@ -1388,6 +1700,13 @@ BEGIN
 END
 ELSE
     UPDATE dbo.Users SET RoleId = @roleId, Status = N'Active', ModifiedDate = SYSUTCDATETIME() WHERE UserId = @userId;
+
+-- The company owner belongs to Head Office and may see every location (only when the branches script has run).
+IF COL_LENGTH(N'dbo.Users', N'BranchId') IS NOT NULL AND OBJECT_ID(N'dbo.Branches', N'U') IS NOT NULL
+BEGIN
+    DECLARE @branchSql NVARCHAR(500) = N'UPDATE dbo.Users SET BranchId = (SELECT TOP (1) BranchId FROM dbo.Branches WHERE IsHeadOffice = 1), AllBranches = 1 WHERE UserId = ' + CAST(@userId AS NVARCHAR(20)) + N' AND BranchId IS NULL';
+    EXEC(@branchSql);
+END
 
 SELECT @userId;";
         await using var conn = new SqlConnection(TenantConnection(reg));
@@ -1581,7 +1900,7 @@ SELECT c.name
                     }
                 }
 
-                // Missing rows only (by primary key); a table without a key is copied only while empty.
+                // Missing rows only (by primary key, then by the table's other unique keys); a table without a key is copied only while empty.
                 List<object[]> missing;
                 if (keyIndexes.Count > 0)
                 {
@@ -1602,6 +1921,48 @@ SELECT c.name
                 {
                     await using var cmd = new SqlCommand($"SELECT CASE WHEN EXISTS (SELECT 1 FROM {dst}) THEN 1 ELSE 0 END;", conn);
                     missing = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) == 1 ? new List<object[]>() : rows;
+                }
+
+                // A row is also not "missing" when another unique key of it (e.g. MenuKey, Name, StatusCode) is already there under a
+                // different id - the schema scripts of a new database seed some rows themselves. Copying those would break the
+                // unique constraint and roll back the whole table.
+                if (missing.Count > 0)
+                {
+                    var uniqueSets = new Dictionary<int, List<string>>();
+                    await using (var uqCmd = new SqlCommand(@"
+SELECT i.index_id, c.name
+  FROM sys.indexes i
+  JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 0
+  JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+ WHERE i.object_id = OBJECT_ID(@t, N'U') AND i.is_unique = 1 AND i.is_primary_key = 0 AND i.has_filter = 0
+ ORDER BY i.index_id, ic.key_ordinal;", conn))
+                    {
+                        uqCmd.Parameters.AddWithValue("@t", dst);
+                        await using var uqRd = await uqCmd.ExecuteReaderAsync(ct);
+                        while (await uqRd.ReadAsync(ct))
+                        {
+                            var indexId = uqRd.GetInt32(0);
+                            if (!uniqueSets.TryGetValue(indexId, out var uniqueColumns)) uniqueSets[indexId] = uniqueColumns = new List<string>();
+                            uniqueColumns.Add(uqRd.GetString(1));
+                        }
+                    }
+                    foreach (var uniqueColumns in uniqueSets.Values)
+                    {
+                        var positions = uniqueColumns.Select(n => columns.FindIndex(c => string.Equals(c, n, StringComparison.OrdinalIgnoreCase))).ToList();
+                        if (positions.Any(i => i < 0)) continue;
+                        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        await using (var exCmd = new SqlCommand($"SELECT {string.Join(", ", uniqueColumns.Select(Q))} FROM {dst};", conn) { CommandTimeout = 600 })
+                        await using (var exRd = await exCmd.ExecuteReaderAsync(ct))
+                        {
+                            while (await exRd.ReadAsync(ct))
+                            {
+                                var exValues = new object[uniqueColumns.Count];
+                                exRd.GetValues(exValues);
+                                existing.Add(RowKey(exValues));
+                            }
+                        }
+                        missing = missing.Where(row => !existing.Contains(RowKey(positions.Select(i => row[i]).ToArray()))).ToList();
+                    }
                 }
 
                 await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);

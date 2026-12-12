@@ -19,7 +19,8 @@ Roles, RolePermissions, MenuItems, EmailTemplates, FollowUpFrequencies, Customer
 PaymentMethods, Relationships, TrackerStatuses, QuotationStatuses, ServiceCategories,
 ServiceSubCategories, Services.
 
-* Same ids as BusinessPanel. Only rows whose key is missing are added - a tenant's own
+* Same ids as BusinessPanel. Only rows whose key is missing are added (a row whose id is
+  new but whose name / code / MenuKey already exists - seeded by a schema script - is skipped, not duplicated) - a tenant's own
   changes are never overwritten or deleted.
 * Each table is copied once per tenant; **Re-seed master data** adds missing rows again
   (e.g. a new status you added in BusinessPanel).

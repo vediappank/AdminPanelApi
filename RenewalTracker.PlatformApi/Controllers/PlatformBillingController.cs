@@ -226,6 +226,7 @@ public class PlatformBillingController : ControllerBase
             Status = "Completed",
             Date = DateTime.UtcNow,
             CustomerNameSnapshot = await ResolveCustomerNameAsync(tenantId, quotation.SalesEnquiryId),
+            ReferenceNo = string.IsNullOrWhiteSpace(dto.ReferenceNo) ? null : dto.ReferenceNo.Trim(),
         };
         _db.Payments.Add(entity);
         await SaveWithUniqueInvoiceNoAsync(entity, tenantId, quotationId: quotationId, licenseId: null);
@@ -262,6 +263,7 @@ public class PlatformBillingController : ControllerBase
             Status = "Completed",
             Date = DateTime.UtcNow,
             CustomerNameSnapshot = string.IsNullOrWhiteSpace(licenseCustomerName) ? "Unknown" : licenseCustomerName,
+            ReferenceNo = string.IsNullOrWhiteSpace(dto.ReferenceNo) ? null : dto.ReferenceNo.Trim(),
         };
         _db.Payments.Add(entity);
         await SaveWithUniqueInvoiceNoAsync(entity, license.TenantId, quotationId: null, licenseId: licenseId);
@@ -451,6 +453,7 @@ public class PlatformBillingController : ControllerBase
             Status = p.Status,
             Date = p.Date,
             InvoiceNo = p.InvoiceNo,
+            ReferenceNo = p.ReferenceNo,
         }).ToList();
     }
 }

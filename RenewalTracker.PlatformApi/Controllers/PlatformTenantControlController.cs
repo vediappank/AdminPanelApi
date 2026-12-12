@@ -32,12 +32,15 @@ public class PlatformTenantControlController : ControllerBase
     private readonly PlatformDbContext _db;
     private readonly ITenantDatabaseService _databases;
     private readonly ICurrentPlatformUserService _currentUser;
+    private readonly ILogger<PlatformTenantControlController> _logger;
 
-    public PlatformTenantControlController(PlatformDbContext db, ITenantDatabaseService databases, ICurrentPlatformUserService currentUser)
+    public PlatformTenantControlController(PlatformDbContext db, ITenantDatabaseService databases, ICurrentPlatformUserService currentUser,
+        ILogger<PlatformTenantControlController> logger)
     {
         _db = db;
         _databases = databases;
         _currentUser = currentUser;
+        _logger = logger;
     }
 
     public class TenantControlDto
@@ -128,6 +131,16 @@ public class PlatformTenantControlController : ControllerBase
         public TenantControlDto? Control { get; set; }
     }
 
+    public class DatabaseOperationLogEntry
+    {
+        public string Action { get; set; } = string.Empty;
+        public string? Detail { get; set; }
+        public bool Success { get; set; }
+        public string? Message { get; set; }
+        public string? PerformedBy { get; set; }
+        public DateTime PerformedDate { get; set; }
+    }
+
     [HttpGet("control")]
     public async Task<ActionResult<TenantControlDto>> Get(int tenantId)
     {
@@ -160,7 +173,7 @@ public class PlatformTenantControlController : ControllerBase
     /// <summary>Automatic / Manual and the database name - only before the database step is done.</summary>
     [HttpPut("database/options")]
     public async Task<ActionResult<DatabaseActionResult>> SetDatabaseOptions(int tenantId, SetDatabaseOptionsRequest request, CancellationToken ct)
-        => await RunAsync(tenantId, () => _databases.SetDatabaseOptionsAsync(
+        => await RunAsync(tenantId, "DatabaseOptions", () => _databases.SetDatabaseOptionsAsync(
             tenantId, new TenantDatabaseOptions(request.DatabaseMode, request.DatabaseName, request.DbUser, request.DbPassword), request.RunNow, ct));
 
     [HttpGet("branding")]
@@ -208,28 +221,78 @@ public class PlatformTenantControlController : ControllerBase
     public async Task<ActionResult<DatabaseActionResult>> Verify(int tenantId, CancellationToken ct)
     {
         var by = _currentUser.IsAuthenticated ? _currentUser.Email : null;
-        return await RunAsync(tenantId, () => _databases.VerifyAsync(tenantId, by, ct));
+        return await RunAsync(tenantId, "Verify", () => _databases.VerifyAsync(tenantId, by, ct));
     }
 
     [HttpPost("database/migrate")]
     public async Task<ActionResult<DatabaseActionResult>> Migrate(int tenantId, CancellationToken ct)
-        => await RunAsync(tenantId, () => _databases.EnsureUpToDateAsync(tenantId, ct));
+        => await RunAsync(tenantId, "Migrate", () => _databases.EnsureUpToDateAsync(tenantId, ct));
 
     [HttpPost("database/seed")]
     public async Task<ActionResult<DatabaseActionResult>> Seed(int tenantId, CancellationToken ct)
-        => await RunAsync(tenantId, () => _databases.ReseedAsync(tenantId, ct));
+        => await RunAsync(tenantId, "Seed", () => _databases.ReseedAsync(tenantId, ct));
+
+    /// <summary>Manual override shown next to a script in the Provisioning details ▸ Scripts tab: runs that one
+    /// named script now, whatever its current status (Applied / Changed / Pending) says. kind/name are matched
+    /// against the files actually on disk under TenantDatabase/{kind}/ - never arbitrary SQL from the request.</summary>
+    [HttpPost("database/scripts/{kind}/{name}/run")]
+    public async Task<ActionResult<DatabaseActionResult>> RunScript(int tenantId, string kind, string name, CancellationToken ct)
+        => await RunAsync(tenantId, "RunScript", () => _databases.RunScriptAsync(tenantId, kind, name, ct), detail: $"{kind}/{name}");
 
     [HttpPost("database/backup")]
     public async Task<ActionResult<DatabaseActionResult>> Backup(int tenantId, CancellationToken ct)
-        => await RunAsync(tenantId, () => _databases.BackupAsync(tenantId, ct));
+        => await RunAsync(tenantId, "Backup", () => _databases.BackupAsync(tenantId, ct));
 
-    private async Task<ActionResult<DatabaseActionResult>> RunAsync(int tenantId, Func<Task<TenantDatabaseRunResult>> action)
+    /// <summary>History of Migrate/Seed/Backup/Verify/RunScript/DatabaseOptions actions on this tenant's
+    /// database - newest first - so an operator can see what happened and when, across app restarts.</summary>
+    [HttpGet("database/operation-log")]
+    public async Task<ActionResult<List<DatabaseOperationLogEntry>>> OperationLog(int tenantId, CancellationToken ct)
+    {
+        if (!await _db.Tenants.AnyAsync(t => t.TenantId == tenantId, ct)) return NotFound(new { message = "Tenant not found." });
+        var rows = await _db.TenantDatabaseOperationLogs.AsNoTracking()
+            .Where(l => l.TenantId == tenantId)
+            .OrderByDescending(l => l.PerformedDate)
+            .Take(200)
+            .Select(l => new DatabaseOperationLogEntry
+            {
+                Action = l.Action, Detail = l.Detail, Success = l.Success,
+                Message = l.Message, PerformedBy = l.PerformedBy, PerformedDate = l.PerformedDate,
+            })
+            .ToListAsync(ct);
+        return Ok(rows);
+    }
+
+    private async Task<ActionResult<DatabaseActionResult>> RunAsync(int tenantId, string action, Func<Task<TenantDatabaseRunResult>> run, string? detail = null)
     {
         if (!await _db.Tenants.AnyAsync(t => t.TenantId == tenantId)) return NotFound(new { message = "Tenant not found." });
-        var result = await action();
+        var result = await run();
         _db.ChangeTracker.Clear();
+        await LogOperationAsync(tenantId, action, detail, result.Success, result.Message);
         var body = new DatabaseActionResult { Success = result.Success, Message = result.Message, Control = await LoadAsync(tenantId) };
         return result.Success ? Ok(body) : BadRequest(body);
+    }
+
+    /// <summary>Best-effort: a logging failure must never hide the real result of the action that just ran.</summary>
+    private async Task LogOperationAsync(int tenantId, string action, string? detail, bool success, string? message)
+    {
+        try
+        {
+            _db.TenantDatabaseOperationLogs.Add(new TenantDatabaseOperationLog
+            {
+                TenantId = tenantId,
+                Action = action,
+                Detail = detail,
+                Success = success,
+                Message = message,
+                PerformedBy = _currentUser.IsAuthenticated ? _currentUser.Email : null,
+                PerformedDate = DateTime.UtcNow,
+            });
+            await _db.SaveChangesAsync(default);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not write a TenantDatabaseOperationLogs row for tenant {TenantId}, action {Action}", tenantId, action);
+        }
     }
 
     private async Task<TenantControlDto?> LoadAsync(int tenantId)

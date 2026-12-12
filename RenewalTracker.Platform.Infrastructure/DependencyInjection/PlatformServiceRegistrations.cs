@@ -35,5 +35,9 @@ public static class PlatformServiceRegistrations
 
         // Website chatbot questions and answers (dbo.WebsiteChatbotQa).
         services.AddScoped<IChatbotQaRepository, ChatbotQaRepository>();
+
+        // Enquiries admin settings - per-tenant entitlements + the shared website/chat routing setting
+        // (dbo.TenantEnquirySettings / dbo.PlatformEnquiryRouting).
+        services.AddScoped<IEnquirySettingsRepository, EnquirySettingsRepository>();
     }
 }

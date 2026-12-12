@@ -269,6 +269,19 @@ static void ConfigureApplicationServices(WebApplicationBuilder builder)
     builder.Services.AddSingleton<WhatsAppCloud>();
     builder.Services.AddSingleton<WebLeadNotifier>();
 
+    // Forwards genuine service enquiries (not CRM-product demo/access requests) from the website into
+    // Business Panel's own Enquiries screen - see BusinessEnquiryForwarder and WebLeadNotifier.EnquiryReceivedAsync.
+    // Reuses "BusinessApiInternal:BaseUrl" (same base URL as the tenant-provisioning cross-call) but its own
+    // per-tenant key ("Enquiries:TenantCode" / "Enquiries:ApiKey" - generated from Business Panel > Enquiry
+    // Sources, not the shared Internal:ServiceKey).
+    builder.Services.AddHttpClient<BusinessEnquiryForwarder>((sp, client) =>
+    {
+        var configuration = sp.GetRequiredService<IConfiguration>();
+        var baseUrl = configuration["BusinessApiInternal:BaseUrl"] ?? "https://localhost:5081/";
+        client.BaseAddress = new Uri(baseUrl);
+        client.Timeout = TimeSpan.FromSeconds(15);
+    });
+
     builder.Services.AddSingleton<PlatformMessagingStore>();
     builder.Services.AddSingleton<PlatformChatbotStore>();
     builder.Services.AddHostedService<PlatformChatbotSeeder>();
