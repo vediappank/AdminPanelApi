@@ -95,9 +95,9 @@ IF OBJECT_ID(N'dbo.EntityDocuments', N'U') IS NULL
 CREATE TABLE dbo.EntityDocuments
 (
     DocumentId         INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_EntityDocuments PRIMARY KEY,
-    CustomerId         INT           NOT NULL CONSTRAINT FK_EntityDocuments_Customer REFERENCES dbo.Customers (CustomerId),
-    ContactId          INT           NULL     CONSTRAINT FK_EntityDocuments_Contact  REFERENCES dbo.CustomerContacts (ContactId),
-    FamilyMemberId     INT           NULL     CONSTRAINT FK_EntityDocuments_Family   REFERENCES dbo.CustomerFamilyMembers (FamilyMemberId),
+    CustomerId         INT           NOT NULL CONSTRAINT FK_EntityDocuments_Customer REFERENCES dbo.Customers (CustomerId) ON DELETE CASCADE,
+    ContactId          INT           NULL,    -- dbo.CustomerContacts; no FK: removed with the employee by trg_CustomerContacts_DeleteDocuments
+    FamilyMemberId     INT           NULL,    -- dbo.CustomerFamilyMembers; no FK: removed with the dependent (one cascade path only)
     DocumentTypeId     INT           NULL     CONSTRAINT FK_EntityDocuments_Type     REFERENCES dbo.DocumentTypes (DocumentTypeId),
     DocumentName       NVARCHAR(150) NOT NULL,
     DocumentNumber     NVARCHAR(300) NULL,
@@ -366,6 +366,27 @@ BEGIN
     WHERE ISNULL(CAST(i.PassportExpiry AS DATE), '19000101') <> ISNULL(CAST(d.PassportExpiry AS DATE), '19000101')
        OR ISNULL(i.PassportNo, N'') <> ISNULL(d.PassportNo, N'');
     IF @@ROWCOUNT > 0 EXEC dbo.usp_EntityDocuments_SyncFromLegacy;
+END;
+GO
+
+/* ---------- An employee / dependent removed from the customer: their documents go with them
+   (as their old fixed dates did). A deleted customer takes its documents through ON DELETE CASCADE. ---------- */
+CREATE OR ALTER TRIGGER dbo.trg_CustomerContacts_DeleteDocuments
+ON dbo.CustomerContacts
+AFTER DELETE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DELETE d FROM dbo.EntityDocuments d INNER JOIN deleted x ON x.ContactId = d.ContactId;
+END;
+GO
+CREATE OR ALTER TRIGGER dbo.trg_CustomerFamilyMembers_DeleteDocuments
+ON dbo.CustomerFamilyMembers
+AFTER DELETE
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DELETE d FROM dbo.EntityDocuments d INNER JOIN deleted x ON x.FamilyMemberId = d.FamilyMemberId;
 END;
 GO
 
