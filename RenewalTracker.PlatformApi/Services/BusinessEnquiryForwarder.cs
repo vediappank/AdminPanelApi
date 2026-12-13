@@ -43,7 +43,7 @@ public class BusinessEnquiryForwarder
     }
 
     public async Task ForwardAsync(string referenceNo, string name, string mobile, string? email,
-        string? enquirySubSource, string? notes, CancellationToken ct = default)
+        string? enquirySubSource, string? notes, CancellationToken ct = default, string? serviceInterest = null)
     {
         using var scope = _scopeFactory.CreateScope();
         var settings = scope.ServiceProvider.GetRequiredService<IEnquirySettingsRepository>();
@@ -65,7 +65,7 @@ public class BusinessEnquiryForwarder
             return;
         }
 
-        var body = new { Name = name, Mobile = mobile, Email = email, EnquirySubSource = enquirySubSource, Notes = notes };
+        var body = new { Name = name, Mobile = mobile, Email = email, EnquirySubSource = enquirySubSource, Notes = notes, ServiceInterest = serviceInterest };
         var request = new HttpRequestMessage(HttpMethod.Post, $"api/public/enquiries/{Uri.EscapeDataString(route.TenantCode)}")
         {
             Content = JsonContent.Create(body),

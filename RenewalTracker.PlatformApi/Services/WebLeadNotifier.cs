@@ -109,7 +109,7 @@ public class WebLeadNotifier
 
         var notes = BusinessPanelNotes(r, request);
         RunInBackground($"Business Panel forward {r.ReferenceNo}",
-            ct => _businessForwarder.ForwardAsync(r.ReferenceNo, r.FullName, r.Phone, r.Email, request.FormCode, notes, ct));
+            ct => _businessForwarder.ForwardAsync(r.ReferenceNo, r.FullName, r.Phone, r.Email, request.FormCode, notes, ct, r.ServiceInterest));
     }
 
     private static string BusinessPanelNotes(WebEnquiryInsertResult r, PublicEnquiryRequest request)
