@@ -62,6 +62,11 @@ IF COL_LENGTH(N'dbo.PlatformMessagingSettings', N'SupportHours') IS NULL
     ALTER TABLE dbo.PlatformMessagingSettings ADD SupportHours NVARCHAR(100) NULL;
 IF COL_LENGTH(N'dbo.PlatformMessagingSettings', N'SupportGreeting') IS NULL
     ALTER TABLE dbo.PlatformMessagingSettings ADD SupportGreeting NVARCHAR(300) NULL;
+-- incoming WhatsApp messages (Business Panel API webhook api/public/whatsapp/webhook)
+IF COL_LENGTH(N'dbo.PlatformMessagingSettings', N'WhatsAppVerifyToken') IS NULL
+    ALTER TABLE dbo.PlatformMessagingSettings ADD WhatsAppVerifyToken NVARCHAR(200) NULL;
+IF COL_LENGTH(N'dbo.PlatformMessagingSettings', N'WhatsAppAppSecret') IS NULL
+    ALTER TABLE dbo.PlatformMessagingSettings ADD WhatsAppAppSecret NVARCHAR(1000) NULL;
 -- requests sent from the support button (e-mailed to SupportEmail and kept here)
 IF OBJECT_ID(N'dbo.SupportRequests', N'U') IS NULL
 CREATE TABLE dbo.SupportRequests
@@ -101,6 +106,10 @@ CREATE TABLE dbo.SupportRequests
         public string? WhatsAppSender { get; set; }
         public string? WhatsAppTemplate { get; set; }
         public string? WhatsAppTemplateLanguage { get; set; }
+        /// <summary>Incoming messages: the verify token typed in Meta ▸ WhatsApp ▸ Configuration ▸ Webhook.</summary>
+        public string? WhatsAppVerifyToken { get; set; }
+        /// <summary>Incoming messages: the Meta app secret that signs every webhook call (stored encrypted).</summary>
+        public string? WhatsAppAppSecret { get; set; }
         public string? DefaultCountryCode { get; set; }
         public bool RemindersEnabled { get; set; }
         public int RemindersRunHour { get; set; } = 8;
@@ -185,6 +194,8 @@ CREATE TABLE dbo.SupportRequests
         s.WhatsAppSender = Str("WhatsAppSender");
         s.WhatsAppTemplate = Str("WhatsAppTemplate");
         s.WhatsAppTemplateLanguage = Str("WhatsAppTemplateLanguage");
+        s.WhatsAppVerifyToken = Str("WhatsAppVerifyToken");
+        s.WhatsAppAppSecret = Unprotect(Str("WhatsAppAppSecret"), s);
         s.DefaultCountryCode = Str("DefaultCountryCode");
         s.RemindersEnabled = (bool)r["RemindersEnabled"];
         s.RemindersRunHour = Convert.ToInt32(r["RemindersRunHour"]);
@@ -209,15 +220,16 @@ WHEN MATCHED THEN UPDATE SET
     SmtpPassword = @SmtpPassword, FromEmail = @FromEmail, FromName = @FromName,
     WhatsAppEnabled = @WhatsAppEnabled, WhatsAppProvider = @WhatsAppProvider, WhatsAppApiUrl = @WhatsAppApiUrl, WhatsAppAccountId = @WhatsAppAccountId,
     WhatsAppApiKey = @WhatsAppApiKey, WhatsAppSender = @WhatsAppSender, WhatsAppTemplate = @WhatsAppTemplate, WhatsAppTemplateLanguage = @WhatsAppTemplateLanguage,
+    WhatsAppVerifyToken = @WhatsAppVerifyToken, WhatsAppAppSecret = @WhatsAppAppSecret,
     DefaultCountryCode = @DefaultCountryCode, RemindersEnabled = @RemindersEnabled, RemindersRunHour = @RemindersRunHour,
     SupportEnabled = @SupportEnabled, SupportWhatsApp = @SupportWhatsApp, SupportEmail = @SupportEmail, SupportHours = @SupportHours, SupportGreeting = @SupportGreeting,
     ModifiedDate = SYSUTCDATETIME(), ModifiedBy = @By
 WHEN NOT MATCHED THEN INSERT (SettingsId, EmailEnabled, SmtpHost, SmtpPort, SmtpEnableSsl, SmtpUserName, SmtpPassword, FromEmail, FromName,
     WhatsAppEnabled, WhatsAppProvider, WhatsAppApiUrl, WhatsAppAccountId, WhatsAppApiKey, WhatsAppSender, WhatsAppTemplate, WhatsAppTemplateLanguage,
-    DefaultCountryCode, RemindersEnabled, RemindersRunHour, SupportEnabled, SupportWhatsApp, SupportEmail, SupportHours, SupportGreeting, ModifiedDate, ModifiedBy)
+    WhatsAppVerifyToken, WhatsAppAppSecret, DefaultCountryCode, RemindersEnabled, RemindersRunHour, SupportEnabled, SupportWhatsApp, SupportEmail, SupportHours, SupportGreeting, ModifiedDate, ModifiedBy)
 VALUES (1, @EmailEnabled, @SmtpHost, @SmtpPort, @SmtpEnableSsl, @SmtpUserName, @SmtpPassword, @FromEmail, @FromName,
     @WhatsAppEnabled, @WhatsAppProvider, @WhatsAppApiUrl, @WhatsAppAccountId, @WhatsAppApiKey, @WhatsAppSender, @WhatsAppTemplate, @WhatsAppTemplateLanguage,
-    @DefaultCountryCode, @RemindersEnabled, @RemindersRunHour, @SupportEnabled, @SupportWhatsApp, @SupportEmail, @SupportHours, @SupportGreeting, SYSUTCDATETIME(), @By);", cn);
+    @WhatsAppVerifyToken, @WhatsAppAppSecret, @DefaultCountryCode, @RemindersEnabled, @RemindersRunHour, @SupportEnabled, @SupportWhatsApp, @SupportEmail, @SupportHours, @SupportGreeting, SYSUTCDATETIME(), @By);", cn);
         void P(string name, SqlDbType type, object? value, int size = 0)
         {
             var p = size > 0 ? cmd.Parameters.Add(name, type, size) : cmd.Parameters.Add(name, type);
@@ -239,6 +251,8 @@ VALUES (1, @EmailEnabled, @SmtpHost, @SmtpPort, @SmtpEnableSsl, @SmtpUserName, @
         P("@WhatsAppSender", SqlDbType.NVarChar, Clean(s.WhatsAppSender), 30);
         P("@WhatsAppTemplate", SqlDbType.NVarChar, Clean(s.WhatsAppTemplate), 200);
         P("@WhatsAppTemplateLanguage", SqlDbType.NVarChar, Clean(s.WhatsAppTemplateLanguage), 20);
+        P("@WhatsAppVerifyToken", SqlDbType.NVarChar, Clean(s.WhatsAppVerifyToken), 200);
+        P("@WhatsAppAppSecret", SqlDbType.NVarChar, Protect(s.WhatsAppAppSecret), 1000);
         P("@DefaultCountryCode", SqlDbType.NVarChar, Clean(s.DefaultCountryCode), 5);
         P("@RemindersEnabled", SqlDbType.Bit, s.RemindersEnabled);
         P("@RemindersRunHour", SqlDbType.Int, Math.Clamp(s.RemindersRunHour, 0, 23));

@@ -62,6 +62,12 @@ public class PlatformMessagingController : ControllerBase
         public string? WhatsAppSender { get; set; }
         public string? WhatsAppTemplate { get; set; }
         public string? WhatsAppTemplateLanguage { get; set; } = "en";
+        /// <summary>Incoming messages: verify token for the Meta webhook (shown, not secret).</summary>
+        public string? WhatsAppVerifyToken { get; set; }
+        /// <summary>Incoming messages: new Meta app secret; empty = keep the stored one.</summary>
+        public string? WhatsAppAppSecret { get; set; }
+        public bool ClearWhatsAppAppSecret { get; set; }
+        public bool HasWhatsAppAppSecret { get; set; }
         public string? DefaultCountryCode { get; set; } = "971";
 
         public bool RemindersEnabled { get; set; }
@@ -106,6 +112,7 @@ public class PlatformMessagingController : ControllerBase
             WhatsAppEnabled = s.WhatsAppEnabled, WhatsAppProvider = s.WhatsAppProvider, WhatsAppApiUrl = s.WhatsAppApiUrl,
             WhatsAppAccountId = s.WhatsAppAccountId, HasWhatsAppApiKey = !string.IsNullOrEmpty(s.WhatsAppApiKey), WhatsAppSender = s.WhatsAppSender,
             WhatsAppTemplate = s.WhatsAppTemplate, WhatsAppTemplateLanguage = s.WhatsAppTemplateLanguage ?? "en",
+            WhatsAppVerifyToken = s.WhatsAppVerifyToken, HasWhatsAppAppSecret = !string.IsNullOrEmpty(s.WhatsAppAppSecret),
             DefaultCountryCode = s.DefaultCountryCode ?? "971",
             RemindersEnabled = s.RemindersEnabled, RemindersRunHour = s.RemindersRunHour,
             SupportEnabled = s.SupportEnabled, SupportWhatsApp = s.SupportWhatsApp, SupportEmail = s.SupportEmail,
@@ -197,6 +204,8 @@ public class PlatformMessagingController : ControllerBase
         WhatsAppApiUrl = d.WhatsAppApiUrl, WhatsAppAccountId = d.WhatsAppAccountId,
         WhatsAppApiKey = d.ClearWhatsAppApiKey ? null : string.IsNullOrEmpty(d.WhatsAppApiKey) ? stored.WhatsAppApiKey : d.WhatsAppApiKey,
         WhatsAppSender = d.WhatsAppSender, WhatsAppTemplate = d.WhatsAppTemplate, WhatsAppTemplateLanguage = d.WhatsAppTemplateLanguage,
+        WhatsAppVerifyToken = d.WhatsAppVerifyToken,
+        WhatsAppAppSecret = d.ClearWhatsAppAppSecret ? null : string.IsNullOrEmpty(d.WhatsAppAppSecret) ? stored.WhatsAppAppSecret : d.WhatsAppAppSecret,
         DefaultCountryCode = d.DefaultCountryCode,
         RemindersEnabled = d.RemindersEnabled, RemindersRunHour = d.RemindersRunHour,
         SupportEnabled = d.SupportEnabled, SupportWhatsApp = d.SupportWhatsApp, SupportEmail = d.SupportEmail,
