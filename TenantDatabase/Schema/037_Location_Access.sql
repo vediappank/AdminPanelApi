@@ -18,6 +18,15 @@
    - Lead / sales / project tables are not filtered yet.
    ===================================================================================================== */
 
+/* Re-run guard: 050_Branch_Filtering_And_Roles.sql replaced this script's filter with a wider one (and its defaults use
+   fn_LocationDefault). Running 037 again after 050 would put the narrow filter back, so it does nothing then. */
+IF OBJECT_ID(N'dbo.fn_LocationAccess_Enquiry', N'IF') IS NOT NULL
+BEGIN
+    PRINT N'037: skipped - 050 (branch filtering on every list) is already in place.';
+    SET NOEXEC ON;
+END
+GO
+
 IF OBJECT_ID(N'dbo.Branches', N'U') IS NULL
 BEGIN
     RAISERROR(N'031_Branches.sql must be run first.', 16, 1);
@@ -246,4 +255,6 @@ BEGIN
     END
     CLOSE pc; DEALLOCATE pc;
 END
+GO
+SET NOEXEC OFF;
 GO
