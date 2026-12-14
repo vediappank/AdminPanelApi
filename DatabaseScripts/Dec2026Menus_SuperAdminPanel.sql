@@ -13,6 +13,7 @@
      document-type-services  Document Services       next to Document Types      (049)
      profit                  Profit                  next to Projects            (052)
      printouts               Printouts               next to Settings            (053)
+     enquiry-approvals       Enquiry Approvals       next to Enquiries           (055)
 
    After running this: Control Center > each company > Manage menus > tick the new ones > Save.
    ===================================================================================================== */
@@ -31,12 +32,13 @@ INSERT @menus VALUES
  (3, N'quotation-approvals',    N'Quotation Approvals', N'task_alt',           N'/quotation-approvals',    N'sale-quotations', 1, N'sales'),
  (4, N'document-type-services', N'Document Services',   N'playlist_add_check', N'/document-type-services', N'document-types',  0, N'customer'),
  (5, N'profit',                 N'Profit',              N'trending_up',        N'/profit',                 N'projects',        1, N'Leads & Sales'),
- (6, N'printouts',              N'Printouts',           N'print',              N'/printouts',              N'settings',        0, N'admin');
+ (6, N'printouts',              N'Printouts',           N'print',              N'/printouts',              N'settings',        0, N'admin'),
+ (7, N'enquiry-approvals',      N'Enquiry Approvals',   N'task_alt',           N'/enquiry-approvals',      N'enquiries',       1, N'Leads & Sales');
 
 DECLARE @seq INT = 1, @key NVARCHAR(100), @name NVARCHAR(100), @icon NVARCHAR(50), @route NVARCHAR(200),
         @nextTo NVARCHAR(100), @offset INT, @defGroup NVARCHAR(100),
         @Parent INT, @App NVARCHAR(30), @Group NVARCHAR(100), @Order INT;
-WHILE @seq <= 6
+WHILE @seq <= 7
 BEGIN
     SELECT @key = MenuKey, @name = DisplayName, @icon = Icon, @route = Route, @nextTo = NextTo, @offset = OrderOffset, @defGroup = DefaultGroup
     FROM @menus WHERE Seq = @seq;
