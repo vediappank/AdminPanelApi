@@ -158,6 +158,186 @@ public class TenantDatabaseService : ITenantDatabaseService
         }
     }
 
+    public async Task<TenantDatabaseRunResult> ResetDatabaseAsync(int tenantId, bool dropDatabase, CancellationToken ct = default)
+    {
+        await EnsureRegistryTableAsync(ct);
+        await Gate.WaitAsync(ct);
+        try
+        {
+            var reg = await _db.TenantDatabases.AsNoTracking().FirstOrDefaultAsync(r => r.TenantId == tenantId, ct);
+            if (reg == null) return new(true, "This company has no database setup yet - it can be set up from the start.");
+            if (reg.VerifiedDate != null || reg.ProvisioningStep >= StepComplete)
+                return new(false, $"The setup of {reg.DatabaseName} is complete (verified), so it is not reset here - a live company's data " +
+                               "would be lost. To remove everything, use Delete company.");
+
+            var note = string.Empty;
+            if (dropDatabase)
+            {
+                var (ok, message) = await DropDatabaseAndLoginAsync(reg, ct);
+                if (!ok) return new(false, message);
+                note = message;
+            }
+            await ClearSetupRecordsAsync(tenantId, ct);
+            return new(true, (dropDatabase ? note + " " : $"{reg.DatabaseName} was not touched. ") +
+                             "The setup records were cleared - choose Automatic or Manual and run the setup again.");
+        }
+        finally
+        {
+            Gate.Release();
+        }
+    }
+
+    public async Task<TenantDatabaseRunResult> DeleteTenantAsync(int tenantId, CancellationToken ct = default)
+    {
+        await EnsureRegistryTableAsync(ct);
+        await Gate.WaitAsync(ct);
+        try
+        {
+            var tenant = await _db.Tenants.AsNoTracking().FirstOrDefaultAsync(t => t.TenantId == tenantId, ct);
+            if (tenant == null) return new(false, "Tenant not found.");
+            var reg = await _db.TenantDatabases.AsNoTracking().FirstOrDefaultAsync(r => r.TenantId == tenantId, ct);
+
+            var note = "It had no database.";
+            if (reg != null)
+            {
+                var (ok, message) = await DropDatabaseAndLoginAsync(reg, ct);
+                if (!ok) return new(false, message + " The company was not deleted.");
+                note = message;
+            }
+
+            // Every row that belongs to the company, children first, in one transaction. Tables missing on an older
+            // server are skipped. Payments stay for the accounts (company / licence link cleared); the operation log
+            // (dbo.TenantDatabaseOperationLogs) stays as the record of what was done.
+            const string sql = @"
+SET XACT_ABORT ON;
+BEGIN TRAN;
+DECLARE @code NVARCHAR(100) = (SELECT TenantCode FROM dbo.Tenants WHERE TenantId = @t);
+IF OBJECT_ID(N'dbo.Payments', N'U') IS NOT NULL
+BEGIN
+    IF OBJECT_ID(N'dbo.Licenses', N'U') IS NOT NULL
+        UPDATE dbo.Payments SET LicenseId = NULL WHERE LicenseId IN (SELECT LicenseId FROM dbo.Licenses WHERE TenantId = @t);
+    UPDATE dbo.Payments SET TenantId = NULL WHERE TenantId = @t;
+END;
+IF OBJECT_ID(N'dbo.TenantSubscriptions', N'U') IS NOT NULL
+BEGIN
+    UPDATE dbo.TenantSubscriptions SET RenewedFromId = NULL
+     WHERE RenewedFromId IN (SELECT TenantSubscriptionId FROM dbo.TenantSubscriptions WHERE TenantId = @t);
+    DELETE dbo.TenantSubscriptions WHERE TenantId = @t;
+END;
+IF OBJECT_ID(N'dbo.TenantLicenses', N'U') IS NOT NULL DELETE dbo.TenantLicenses WHERE TenantId = @t;
+IF OBJECT_ID(N'dbo.Licenses', N'U') IS NOT NULL DELETE dbo.Licenses WHERE TenantId = @t;
+IF OBJECT_ID(N'dbo.TenantModules', N'U') IS NOT NULL DELETE dbo.TenantModules WHERE TenantId = @t;
+IF OBJECT_ID(N'dbo.AppConfigs', N'U') IS NOT NULL DELETE dbo.AppConfigs WHERE TenantId = @t;
+IF OBJECT_ID(N'dbo.ApplicationConfiguration', N'U') IS NOT NULL DELETE dbo.ApplicationConfiguration WHERE TenantId = @t;
+IF OBJECT_ID(N'dbo.DeviceActivations', N'U') IS NOT NULL DELETE dbo.DeviceActivations WHERE TenantId = @t;
+IF OBJECT_ID(N'dbo.TenantUsers', N'U') IS NOT NULL DELETE dbo.TenantUsers WHERE TenantId = @t;
+IF OBJECT_ID(N'dbo.TenantEnquirySettings', N'U') IS NOT NULL DELETE dbo.TenantEnquirySettings WHERE TenantId = @t;
+IF OBJECT_ID(N'dbo.TenantBrandingCache', N'U') IS NOT NULL DELETE dbo.TenantBrandingCache WHERE TenantId = @t;
+IF OBJECT_ID(N'dbo.PlatformEnquiryRouting', N'U') IS NOT NULL AND @code IS NOT NULL
+    DELETE dbo.PlatformEnquiryRouting WHERE TenantCode = @code;
+-- dbo.TenantDatabases, TenantDevices, TenantMenuAssignments, TenantMessagingSettings and TenantProvisioningSteps go with
+-- the company (ON DELETE CASCADE).
+DELETE dbo.Tenants WHERE TenantId = @t;
+COMMIT;";
+            await using (var conn = new SqlConnection(BaseConnectionString))
+            {
+                await conn.OpenAsync(ct);
+                await using var cmd = new SqlCommand(sql, conn) { CommandTimeout = 120 };
+                cmd.Parameters.AddWithValue("@t", tenantId);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+            _db.ChangeTracker.Clear();
+            return new(true, $"Company {tenant.TenantName} ({tenant.TenantCode}) was deleted with all its records. {note} Its payments are kept, without the company link.");
+        }
+        catch (SqlException ex)
+        {
+            _logger.LogError(ex, "Deleting tenant {TenantId} failed", tenantId);
+            return new(false, $"The company could not be deleted (nothing was removed from the Admin Panel): {ex.Message}");
+        }
+        finally
+        {
+            Gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Drops the company's database (with the provisioning login when one is set up, else the API's login) and the
+    /// company's own login when the API created it. A database that is already gone is fine. A Plesk database the API
+    /// is not allowed to drop: (false, what to do). True = gone now, message says what was done.
+    /// </summary>
+    private async Task<(bool Ok, string Message)> DropDatabaseAndLoginAsync(TenantDatabase reg, CancellationToken ct)
+    {
+        var database = reg.DatabaseName;
+        if (string.IsNullOrWhiteSpace(database) || !ValidDatabaseName.IsMatch(database))
+            return (true, "It had no valid database name.");
+        var reserved = new[] { "master", "model", "msdb", "tempdb", AdminDatabase, TemplateDatabase };
+        if (reserved.Any(r => string.Equals(r, database, StringComparison.OrdinalIgnoreCase)))
+            return (false, $"{database} is a system / platform database and is never dropped.");
+
+        var provisioning = await new ProvisioningServerStore(_config).GetCredentialsAsync(ct);
+        var master = provisioning is { } p ? new ProvisioningServerStore(_config).MasterConnection(p.Login, p.Password) : ConnectionFor("master");
+        string result;
+        try
+        {
+            await using var conn = new SqlConnection(master);
+            await conn.OpenAsync(ct);
+            await using var cmd = new SqlCommand($@"
+IF DB_ID(@n) IS NULL SELECT 0;
+ELSE BEGIN
+    ALTER DATABASE {Q(database)} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE {Q(database)};
+    SELECT 1;
+END", conn) { CommandTimeout = 600 };
+            cmd.Parameters.AddWithValue("@n", database);
+            result = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) == 1 ? $"Database {database} was deleted." : $"Database {database} was already gone.";
+        }
+        catch (SqlException ex) when (ex.Number is 262 or 3701 or 5011 or 916 or 15247 or 229 or 300)
+        {
+            return (false, $"The Admin Panel is not allowed to delete database {database} ({ex.Message}). " +
+                           $"Delete it in Plesk (Databases > {database} > Remove) - or set up Settings > Database server - then try again.");
+        }
+
+        if (HasCreatedLogin(reg) && provisioning is { } pl)
+        {
+            try
+            {
+                await using var conn = new SqlConnection(new ProvisioningServerStore(_config).MasterConnection(pl.Login, pl.Password));
+                await conn.OpenAsync(ct);
+                await using var cmd = new SqlCommand($"IF SUSER_ID(@l) IS NOT NULL DROP LOGIN {Q(reg.DbUser!.Trim())};", conn);
+                cmd.Parameters.AddWithValue("@l", reg.DbUser!.Trim());
+                await cmd.ExecuteNonQueryAsync(ct);
+                result += $" Its login {reg.DbUser} was deleted.";
+            }
+            catch (SqlException ex)
+            {
+                result += $" Its login {reg.DbUser} could not be deleted ({ex.Message}) - delete it on the SQL Server when it is not in use.";
+            }
+        }
+        else if (HasOwnLogin(reg) && !HasCreatedLogin(reg))
+        {
+            result += $" Its Plesk user {reg.DbUser} was not touched (remove it in Plesk if it is no longer needed).";
+        }
+        return (true, result);
+    }
+
+    /// <summary>Removes a company's setup records so its database can be set up again from step 1.</summary>
+    private async Task ClearSetupRecordsAsync(int tenantId, CancellationToken ct)
+    {
+        await using var conn = new SqlConnection(BaseConnectionString);
+        await conn.OpenAsync(ct);
+        await using var cmd = new SqlCommand(@"
+SET XACT_ABORT ON;
+BEGIN TRAN;
+IF OBJECT_ID(N'dbo.TenantProvisioningSteps', N'U') IS NOT NULL DELETE dbo.TenantProvisioningSteps WHERE TenantId = @t;
+IF OBJECT_ID(N'dbo.TenantUsers', N'U') IS NOT NULL DELETE dbo.TenantUsers WHERE TenantId = @t;
+IF OBJECT_ID(N'dbo.TenantBrandingCache', N'U') IS NOT NULL DELETE dbo.TenantBrandingCache WHERE TenantId = @t;
+DELETE dbo.TenantDatabases WHERE TenantId = @t;
+COMMIT;", conn);
+        cmd.Parameters.AddWithValue("@t", tenantId);
+        await cmd.ExecuteNonQueryAsync(ct);
+        _db.ChangeTracker.Clear();
+    }
+
     public async Task<TenantDatabaseRunResult> ReseedAsync(int tenantId, CancellationToken ct = default)
     {
         if (!FeatureEnabled) return new(false, "Tenant databases are switched off (TenantDatabase:Enabled = false).");

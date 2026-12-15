@@ -243,6 +243,47 @@ public class PlatformTenantControlController : ControllerBase
     public async Task<ActionResult<DatabaseActionResult>> Backup(int tenantId, CancellationToken ct)
         => await RunAsync(tenantId, "Backup", () => _databases.BackupAsync(tenantId, ct));
 
+    public class ConfirmRequest
+    {
+        /// <summary>Must equal the database name (reset) or the company code (delete) - typed by the operator.</summary>
+        public string? Confirm { get; set; }
+    }
+
+    /// <summary>Failed / unfinished setup only: drops the company's database (and the login the API made for it) and
+    /// clears the setup records, so the database can be set up again from step 1. Typed confirmation required.</summary>
+    [HttpPost("database/delete")]
+    public async Task<ActionResult<DatabaseActionResult>> DeleteDatabase(int tenantId, [FromBody] ConfirmRequest body, CancellationToken ct)
+    {
+        var reg = await _db.TenantDatabases.AsNoTracking().FirstOrDefaultAsync(r => r.TenantId == tenantId, ct);
+        if (reg != null && !string.Equals(body?.Confirm?.Trim(), reg.DatabaseName, StringComparison.OrdinalIgnoreCase))
+            return BadRequest(new { message = $"Type the database name ({reg.DatabaseName}) to confirm." });
+        return await RunAsync(tenantId, "DeleteDatabase", () => _databases.ResetDatabaseAsync(tenantId, dropDatabase: true, ct), detail: reg?.DatabaseName);
+    }
+
+    /// <summary>Failed / unfinished setup only: clears the setup records without touching the database, so Automatic /
+    /// Manual and the database details can be chosen again.</summary>
+    [HttpPost("database/reconfigure")]
+    public async Task<ActionResult<DatabaseActionResult>> Reconfigure(int tenantId, CancellationToken ct)
+        => await RunAsync(tenantId, "Reconfigure", () => _databases.ResetDatabaseAsync(tenantId, dropDatabase: false, ct));
+
+    /// <summary>Deletes the company, every record that belongs to it and its database. Typed company code required.</summary>
+    [HttpDelete("")]
+    public async Task<ActionResult<object>> DeleteTenant(int tenantId, [FromBody] ConfirmRequest body, CancellationToken ct)
+    {
+        var tenant = await _db.Tenants.AsNoTracking().FirstOrDefaultAsync(t => t.TenantId == tenantId, ct);
+        if (tenant == null) return NotFound(new { message = "Tenant not found." });
+        if (!string.Equals(body?.Confirm?.Trim(), tenant.TenantCode, StringComparison.OrdinalIgnoreCase))
+            return BadRequest(new { message = $"Type the company code ({tenant.TenantCode}) to confirm." });
+
+        var result = await _databases.DeleteTenantAsync(tenantId, ct);
+        _db.ChangeTracker.Clear();
+        // The log row keeps the company id after the company is gone - it is the record of who deleted it.
+        await LogOperationAsync(tenantId, "DeleteTenant", $"{tenant.TenantCode} - {tenant.TenantName}", result.Success, result.Message);
+        _logger.LogWarning("Tenant {TenantId} ({Code}) delete by {User}: {Ok} {Message}", tenantId, tenant.TenantCode,
+            _currentUser.IsAuthenticated ? _currentUser.Email : "?", result.Success, result.Message);
+        return result.Success ? Ok(new { success = true, message = result.Message }) : BadRequest(new { success = false, message = result.Message });
+    }
+
     /// <summary>History of Migrate/Seed/Backup/Verify/RunScript/DatabaseOptions actions on this tenant's
     /// database - newest first - so an operator can see what happened and when, across app restarts.</summary>
     [HttpGet("database/operation-log")]

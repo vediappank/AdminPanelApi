@@ -47,6 +47,15 @@ public interface ITenantDatabaseService
     /// <summary>Full COPY_ONLY backup of the tenant database.</summary>
     Task<TenantDatabaseRunResult> BackupAsync(int tenantId, CancellationToken ct = default);
 
+    /// <summary>Failed / unfinished setup only (not yet verified): dropDatabase = drop the company's database and the login
+    /// the API created for it; always clears the setup records (database record, steps, login directory entries) so the
+    /// database can be set up again from the start. The company itself is kept.</summary>
+    Task<TenantDatabaseRunResult> ResetDatabaseAsync(int tenantId, bool dropDatabase, CancellationToken ct = default);
+
+    /// <summary>Deletes the company with every record that belongs to it, and its database (plus the login the API created)
+    /// when the API is allowed to drop it. Payments are kept for the accounts, with the company link cleared.</summary>
+    Task<TenantDatabaseRunResult> DeleteTenantAsync(int tenantId, CancellationToken ct = default);
+
     /// <summary>Runs EnsureUpToDateAsync for every tenant whose database is enabled (used by the background worker).
     /// registryOnly = just create / upgrade SuperAdminPanel.dbo.TenantDatabases.</summary>
     Task MigrateAllAsync(CancellationToken ct = default, bool registryOnly = false);
