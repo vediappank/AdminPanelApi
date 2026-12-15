@@ -22,6 +22,11 @@ public class TenantDatabase
     [MaxLength(128)]
     public string? ServerName { get; set; }
 
+    /// <summary>SQL Server of this company's database when it is NOT the Admin Panel's own server (e.g. a Plesk
+    /// database on another machine: 10.0.0.5\\MSSQLSERVER2022 or host,port). Null = same server as the Admin Panel.
+    /// Both the Admin Panel API and the Business Panel API connect there with DbUser / DbPassword.</summary>
+    public string? DbServer { get; set; }
+
     /// <summary>How the database comes into existence: "Automatic" = the API runs CREATE DATABASE itself
     /// (its SQL login needs CREATE DATABASE permission); "Manual" = an operator creates it first
     /// (e.g. Plesk ▸ Databases ▸ Add Database, exact name = DatabaseName, API login as owner) and

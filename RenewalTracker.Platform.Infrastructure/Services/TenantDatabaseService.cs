@@ -108,6 +108,8 @@ public class TenantDatabaseService : ITenantDatabaseService
 
     private static readonly Regex ValidDatabaseName = new(@"^[A-Za-z0-9_\-]{1,100}$", RegexOptions.Compiled);
     private static readonly Regex ValidDbUser = new(@"^[A-Za-z0-9_\-\.@]{1,128}$", RegexOptions.Compiled);
+    /// <summary>SQL Server address: host or IP, optional \\instance and/or ,port (e.g. 10.0.0.5\\MSSQLSERVER2022, db.example.com,1433).</summary>
+    private static readonly Regex ValidDbServer = new(@"^(tcp:)?[A-Za-z0-9_\-\.]{1,200}(\\[A-Za-z0-9_\-\$]{1,100})?(,\d{1,5})?$", RegexOptions.Compiled);
 
     /// <summary>True when this tenant database is opened with its own SQL user (Manual mode + user entered).</summary>
     private static bool HasOwnLogin(TenantDatabase reg) => !string.IsNullOrWhiteSpace(reg.DbUser);
@@ -273,6 +275,10 @@ COMMIT;";
         var reserved = new[] { "master", "model", "msdb", "tempdb", AdminDatabase, TemplateDatabase };
         if (reserved.Any(r => string.Equals(r, database, StringComparison.OrdinalIgnoreCase)))
             return (false, $"{database} is a system / platform database and is never dropped.");
+
+        if (!string.IsNullOrWhiteSpace(reg.DbServer))
+            return (false, $"Database {database} is on another server ({reg.DbServer}), so the Admin Panel does not delete it. " +
+                           $"Remove it in Plesk on that server (Databases > {database} > Remove), then click Reconfigure database.");
 
         var provisioning = await new ProvisioningServerStore(_config).GetCredentialsAsync(ct);
         var master = provisioning is { } p ? new ProvisioningServerStore(_config).MasterConnection(p.Login, p.Password) : ConnectionFor("master");
@@ -532,7 +538,7 @@ COMMIT;", conn);
             var clean = Regex.Replace(tenantCode ?? string.Empty, "[^A-Za-z0-9_]", string.Empty).ToUpperInvariant();
             suggested = Prefix + clean;
         }
-        return new TenantDatabaseDefaults(DefaultMode, suggested, Prefix, SqlLogin, FeatureEnabled, CredentialKey.Length > 0);
+        return new TenantDatabaseDefaults(DefaultMode, suggested, Prefix, SqlLogin, FeatureEnabled, CredentialKey.Length > 0, AdminServer);
     }
 
     public async Task<string?> ValidateDatabaseOptionsAsync(TenantDatabaseOptions? options, int? forTenantId, CancellationToken ct = default)
@@ -588,10 +594,16 @@ COMMIT;", conn);
         // login (Settings > Database server) and kept, or else the API's own login.
         if (mode == TenantDatabaseModes.Automatic)
         {
+            reg.DbServer = null;   // Automatic databases are always made on the Admin Panel's own server
             if (previousMode == TenantDatabaseModes.Automatic) return null;
             reg.DbUser = null;
             reg.DbPassword = null;
             return null;
+        }
+        if (options.DbServer != null)   // not sent = keep
+        {
+            if (DbServerError(options.DbServer) is string serverError) return serverError;
+            reg.DbServer = OtherServerOrNull(options.DbServer);
         }
         if (options.DbUser == null) return null;   // not sent = keep
         var user = options.DbUser.Trim();
@@ -627,9 +639,117 @@ COMMIT;", conn);
     }
 
     /// <summary>Connection string for the tenant database: its own user (Manual + user entered) or the API's login.</summary>
+    public async Task<ConnectionTestResult> TestConnectionAsync(int? tenantId, TenantDatabaseOptions candidate, CancellationToken ct = default)
+    {
+        var checks = new List<ConnectionCheck>();
+        var server = OtherServerOrNull(candidate.DbServer);
+        var shown = server ?? AdminServer;
+        ConnectionTestResult Done() => new(checks.Count > 0 && checks.All(c => c.Ok), shown, server == null, checks);
+
+        if (DbServerError(candidate.DbServer) is string serverError) { checks.Add(new("Server", false, serverError)); return Done(); }
+        var database = candidate.DatabaseName?.Trim() ?? string.Empty;
+        if (!ValidDatabaseName.IsMatch(database)) { checks.Add(new("Database", false, "Enter the database name (letters, digits, _ and - only).")); return Done(); }
+
+        var user = candidate.DbUser?.Trim();
+        var password = candidate.DbPassword;
+        if (string.IsNullOrEmpty(user))
+        {
+            if (server != null) { checks.Add(new("Sign in", false, "A database on another server needs its database user and password.")); return Done(); }
+        }
+        else
+        {
+            if (!ValidDbUser.IsMatch(user)) { checks.Add(new("Sign in", false, "Database user: letters, digits and _ - . @ only.")); return Done(); }
+            if (string.IsNullOrEmpty(password) && tenantId is int id)
+            {
+                // No password typed: the saved one of the same user (stored encrypted).
+                var saved = await _db.TenantDatabases.AsNoTracking().FirstOrDefaultAsync(r => r.TenantId == id, ct);
+                if (saved != null && string.Equals(saved.DbUser?.Trim(), user, StringComparison.OrdinalIgnoreCase)
+                    && !string.IsNullOrEmpty(saved.DbPassword) && CredentialKey.Length > 0)
+                {
+                    try { password = TenantDbSecret.Unprotect(saved.DbPassword, CredentialKey); }
+                    catch (Exception ex) when (ex is CryptographicException or FormatException) { password = null; }
+                }
+            }
+            if (string.IsNullOrEmpty(password)) { checks.Add(new("Sign in", false, $"Enter the password of database user {user}.")); return Done(); }
+        }
+
+        var b = new SqlConnectionStringBuilder(BaseConnectionString) { InitialCatalog = database, ConnectTimeout = 15, Pooling = false };
+        if (server != null) b.DataSource = server;
+        if (!string.IsNullOrEmpty(user)) { b.IntegratedSecurity = false; b.UserID = user; b.Password = password; }
+        var who = string.IsNullOrEmpty(user) ? LoginText : $"user {user}";
+
+        try
+        {
+            await using var conn = new SqlConnection(b.ConnectionString);
+            await conn.OpenAsync(ct);
+            checks.Add(new("Server", true, $"{shown} answered."));
+            checks.Add(new("Sign in", true, $"Signed in as {who}."));
+            checks.Add(new("Database", true, $"{database} opened."));
+            await using var cmd = new SqlCommand(@"SELECT CASE WHEN IS_ROLEMEMBER('db_owner') = 1
+     OR HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER ANY SECURITY POLICY') = 1 THEN 1 ELSE 0 END", conn);
+            var owner = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) == 1;
+            checks.Add(owner
+                ? new("Owner rights", true, $"{who} is the owner (db_owner) - all scripts, including the branch filter, can run.")
+                : new("Owner rights", false, $"{who} can open {database} but is not its owner. In Plesk open Databases > {database} > User Management and " +
+                      $"give it full access (db_owner) - or in SSMS: USE [{database}]; ALTER ROLE db_owner ADD MEMBER [{user ?? "the user"}];"));
+        }
+        catch (SqlException ex) when (ex.Number == 18456)
+        {
+            checks.Add(new("Server", true, $"{shown} answered."));
+            checks.Add(new("Sign in", false, $"{who} could not sign in - the user name or password is wrong, or the user belongs to another server."));
+        }
+        catch (SqlException ex) when (ex.Number is 4060 or 916)
+        {
+            checks.Add(new("Server", true, $"{shown} answered."));
+            checks.Add(new("Sign in", true, $"Signed in as {who}."));
+            checks.Add(new("Database", false, $"{database} does not exist on {shown}, or {who} is not a user of it. In Plesk check Databases > {database} (exact name) > User Management."));
+        }
+        catch (SqlException ex)
+        {
+            checks.Add(new("Server", false, $"{shown} could not be reached ({ex.Message}). Check the address (IP\\instance or host,port), that SQL Server " +
+                                             "allows remote connections and that the firewall lets the Admin Panel server in (usually port 1433)."));
+        }
+        catch (InvalidOperationException ex)
+        {
+            checks.Add(new("Server", false, ex.Message));
+        }
+        return Done();
+    }
+
+    /// <summary>The Admin Panel's own SQL Server (DefaultConnection), as written in its connection string.</summary>
+    private string AdminServer => new SqlConnectionStringBuilder(BaseConnectionString).DataSource;
+
+    /// <summary>"" / the Admin Panel's own server = null; otherwise the other server, trimmed.</summary>
+    private string? OtherServerOrNull(string? server)
+    {
+        var s = server?.Trim();
+        if (string.IsNullOrEmpty(s) || SameServerText(s, AdminServer)) return null;
+        return s;
+    }
+
+    private static bool SameServerText(string a, string b)
+    {
+        static string N(string x) => x.Trim().ToLowerInvariant().Replace("tcp:", "").Replace("(local)", ".").Replace("localhost", ".").Replace("127.0.0.1", ".");
+        return N(a) == N(b);
+    }
+
+    private static string? DbServerError(string? server)
+    {
+        var s = server?.Trim();
+        if (string.IsNullOrEmpty(s)) return null;
+        return ValidDbServer.IsMatch(s) ? null
+            : "Database server: a host name or IP address, optionally with \\instance and/or ,port - e.g. 10.0.0.5\\MSSQLSERVER2022 or db.example.com,1433.";
+    }
+
     private string TenantConnection(TenantDatabase reg)
     {
         var b = new SqlConnectionStringBuilder(BaseConnectionString) { InitialCatalog = reg.DatabaseName };
+        if (!string.IsNullOrWhiteSpace(reg.DbServer))
+        {
+            if (!HasOwnLogin(reg))
+                throw new InvalidOperationException($"Database {reg.DatabaseName} is on another server ({reg.DbServer}) - enter its database user and password on the Manual panel.");
+            b.DataSource = reg.DbServer.Trim();
+        }
         if (!HasOwnLogin(reg)) return b.ConnectionString;
 
         if (string.IsNullOrEmpty(reg.DbPassword))
@@ -993,7 +1113,8 @@ WHEN NOT MATCHED THEN INSERT (TenantId, StepNo, StepName, StartedDate, Completed
                 c.Parameters.AddWithValue("@n", n);
                 return await c.ExecuteScalarAsync(ct) is not (null or DBNull);
             }
-            dbExists = await Exists(dbName);
+            // A database on another server cannot be looked up here - opening it below tells whether it is there.
+            dbExists = !string.IsNullOrWhiteSpace(reg?.DbServer) || await Exists(dbName);
             templateExists = template.Length > 0 && await Exists(template);
         }
 
@@ -2408,7 +2529,7 @@ SELECT ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CREATE TABLE'), 0)
             if (Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) != 1)
                 throw new InvalidOperationException(own
                     ? $"Database {database} opens with {who}, but that user cannot read, write and create tables in it. " +
-                      $"In Plesk open Databases > {database} > User Management and give {reg.DbUser} \"Read and Write\" access, then run again."
+                      $"In Plesk open Databases > {database} > User Management and give {reg.DbUser} full access (db_owner) - not only \"Read and Write\" - then run again."
                     : $"Database {database} exists, but {LoginText} cannot create tables in it. " +
                       $"In Plesk open the database > User Management and give {LoginText} full (db_owner) access - or enter the " +
                       $"database's own Plesk user and password on the Manual panel - then click Run again.");
@@ -2423,13 +2544,14 @@ SELECT ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CREATE TABLE'), 0)
             bool exists;
             try
             {
+                if (!string.IsNullOrWhiteSpace(reg.DbServer)) throw new InvalidOperationException("other server");
                 await using var master = new SqlConnection(ConnectionFor("master"));
                 await master.OpenAsync(ct);
                 await using var check = new SqlCommand("SELECT CASE WHEN DB_ID(@n) IS NULL THEN 0 ELSE 1 END", master);
                 check.Parameters.AddWithValue("@n", database);
                 exists = Convert.ToInt32(await check.ExecuteScalarAsync(ct)) == 1;
             }
-            catch (SqlException)
+            catch (Exception ex2) when (ex2 is SqlException or InvalidOperationException)
             {
                 exists = false;
             }
@@ -2523,6 +2645,7 @@ IF COL_LENGTH(N'dbo.TenantDatabases', N'SettingsJson') IS NULL ALTER TABLE dbo.T
 IF COL_LENGTH(N'dbo.TenantDatabases', N'DatabaseMode') IS NULL ALTER TABLE dbo.TenantDatabases ADD DatabaseMode NVARCHAR(10) NOT NULL CONSTRAINT DF_TenantDatabases_DatabaseMode DEFAULT (N'Automatic');
 IF COL_LENGTH(N'dbo.TenantDatabases', N'DbUser') IS NULL ALTER TABLE dbo.TenantDatabases ADD DbUser NVARCHAR(128) NULL;
 IF COL_LENGTH(N'dbo.TenantDatabases', N'DbPassword') IS NULL ALTER TABLE dbo.TenantDatabases ADD DbPassword NVARCHAR(500) NULL;
+IF COL_LENGTH(N'dbo.TenantDatabases', N'DbServer') IS NULL ALTER TABLE dbo.TenantDatabases ADD DbServer NVARCHAR(256) NULL;
 -- Start / finish time of every provisioning step, per tenant.
 IF OBJECT_ID(N'dbo.TenantProvisioningSteps', N'U') IS NULL
 BEGIN

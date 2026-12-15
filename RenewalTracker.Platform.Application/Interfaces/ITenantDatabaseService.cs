@@ -56,6 +56,10 @@ public interface ITenantDatabaseService
     /// when the API is allowed to drop it. Payments are kept for the accounts, with the company link cleared.</summary>
     Task<TenantDatabaseRunResult> DeleteTenantAsync(int tenantId, CancellationToken ct = default);
 
+    /// <summary>Manual setup: can the database be opened on that server with that user, and is the user its owner?
+    /// tenantId (optional) = use the saved password when none is entered for the same user.</summary>
+    Task<ConnectionTestResult> TestConnectionAsync(int? tenantId, TenantDatabaseOptions candidate, CancellationToken ct = default);
+
     /// <summary>Runs EnsureUpToDateAsync for every tenant whose database is enabled (used by the background worker).
     /// registryOnly = just create / upgrade SuperAdminPanel.dbo.TenantDatabases.</summary>
     Task MigrateAllAsync(CancellationToken ct = default, bool registryOnly = false);
@@ -136,12 +140,19 @@ public static class TenantDatabaseModes
 /// (mode: TenantDatabase:DefaultMode, name: prefix + tenant code).
 /// Manual mode: DbUser / DbPassword = the database's own SQL user (the one Plesk creates with the database).
 /// DbUser null = keep, "" = none (use the API's own login). DbPassword empty = keep the saved one (same user only).</summary>
-public record TenantDatabaseOptions(string? Mode, string? DatabaseName, string? DbUser = null, string? DbPassword = null);
+/// <summary>DbServer: Manual only - another SQL Server (null = keep, "" = the Admin Panel's own server).</summary>
+public record TenantDatabaseOptions(string? Mode, string? DatabaseName, string? DbUser = null, string? DbPassword = null, string? DbServer = null);
+
+/// <summary>One line of Test connection: what was checked, passed or not, and what to do.</summary>
+public record ConnectionCheck(string Name, bool Ok, string Detail);
+
+/// <summary>Test connection result: Ok = every check passed (the setup can be run).</summary>
+public record ConnectionTestResult(bool Ok, string Server, bool SameServer, List<ConnectionCheck> Checks);
 
 /// <summary>What the Provision tenant form pre-selects. SqlLogin = the login the API connects with -
 /// in Manual mode either that login owns the database you create, or you enter the database's own user.
 /// CanStoreDbPassword = TenantDatabase:CredentialKey is set (needed to save a database user's password).</summary>
-public record TenantDatabaseDefaults(string DefaultMode, string SuggestedDatabaseName, string Prefix, string? SqlLogin, bool Enabled, bool CanStoreDbPassword);
+public record TenantDatabaseDefaults(string DefaultMode, string SuggestedDatabaseName, string Prefix, string? SqlLogin, bool Enabled, bool CanStoreDbPassword, string? AdminServer = null);
 
 /// <summary>Business Panel branding of one tenant. Available = false while its database has no settings table yet
 /// (Message says why); DefaultName = the tenant's name, used when no company name is set.</summary>

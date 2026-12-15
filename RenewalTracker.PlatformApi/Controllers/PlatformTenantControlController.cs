@@ -61,6 +61,10 @@ public class PlatformTenantControlController : ControllerBase
         /// <summary>TenantDatabase:CredentialKey is set - a database user's password can be saved.</summary>
         public bool CanStoreDbPassword { get; set; }
         public string? ServerName { get; set; }
+        /// <summary>Another SQL Server for this company's database (null = same server as the Admin Panel).</summary>
+        public string? DbServer { get; set; }
+        /// <summary>The Admin Panel's own SQL Server, shown as "Same server as the Admin Panel".</summary>
+        public string? AdminServer { get; set; }
         public string? SchemaVersion { get; set; }
         public string? SeedVersion { get; set; }
         public DateTime? LastBackupDate { get; set; }
@@ -101,6 +105,8 @@ public class PlatformTenantControlController : ControllerBase
         public string? DbUser { get; set; }
         /// <summary>Its password - empty = keep the saved one (same user). Stored encrypted.</summary>
         public string? DbPassword { get; set; }
+        /// <summary>Manual: SQL Server of the database when it is not the Admin Panel's. Null = keep, "" = same server.</summary>
+        public string? DbServer { get; set; }
         /// <summary>True = start provisioning straight away with the new choice (Run again).</summary>
         public bool RunNow { get; set; }
     }
@@ -174,7 +180,24 @@ public class PlatformTenantControlController : ControllerBase
     [HttpPut("database/options")]
     public async Task<ActionResult<DatabaseActionResult>> SetDatabaseOptions(int tenantId, SetDatabaseOptionsRequest request, CancellationToken ct)
         => await RunAsync(tenantId, "DatabaseOptions", () => _databases.SetDatabaseOptionsAsync(
-            tenantId, new TenantDatabaseOptions(request.DatabaseMode, request.DatabaseName, request.DbUser, request.DbPassword), request.RunNow, ct));
+            tenantId, new TenantDatabaseOptions(request.DatabaseMode, request.DatabaseName, request.DbUser, request.DbPassword, request.DbServer), request.RunNow, ct));
+
+    public class TestConnectionRequest
+    {
+        public string? DbServer { get; set; }
+        public string? DatabaseName { get; set; }
+        public string? DbUser { get; set; }
+        /// <summary>Empty = the saved password of the same user (existing company only).</summary>
+        public string? DbPassword { get; set; }
+        /// <summary>Existing company (Complete / Retry provisioning); null on a brand-new company.</summary>
+        public int? TenantId { get; set; }
+    }
+
+    /// <summary>Manual setup: server reachable, user signs in, database opens, user is its owner (db_owner).</summary>
+    [HttpPost("~/api/platform/tenants/database-test")]
+    public async Task<ActionResult<ConnectionTestResult>> TestConnection([FromBody] TestConnectionRequest request, CancellationToken ct)
+        => Ok(await _databases.TestConnectionAsync(request.TenantId,
+            new TenantDatabaseOptions("Manual", request.DatabaseName, request.DbUser, request.DbPassword, request.DbServer), ct));
 
     [HttpGet("branding")]
     public async Task<ActionResult<TenantBranding>> GetBranding(int tenantId, CancellationToken ct)
@@ -361,6 +384,8 @@ public class PlatformTenantControlController : ControllerBase
             HasDbPassword = reg?.DatabaseMode == TenantDatabaseModes.Manual && !string.IsNullOrEmpty(reg.DbPassword),
             CanStoreDbPassword = defaults.CanStoreDbPassword,
             ServerName = reg?.ServerName,
+            DbServer = reg?.DbServer,
+            AdminServer = defaults.AdminServer,
             SchemaVersion = reg?.SchemaVersion,
             SeedVersion = reg?.SeedVersion,
             LastBackupDate = reg?.LastBackupDate,

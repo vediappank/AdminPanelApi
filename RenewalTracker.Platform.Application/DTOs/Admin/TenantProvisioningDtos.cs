@@ -70,6 +70,9 @@ public class ProvisionTenantDto
 
     /// <summary>Password of DbUser - stored encrypted, never logged.</summary>
     public string? DbPassword { get; set; }
+
+    /// <summary>Manual only: SQL Server of the database when it is not the Admin Panel's own server. Empty = same server.</summary>
+    public string? DbServer { get; set; }
 }
 
 /// <summary>

@@ -71,6 +71,7 @@ GO
 IF COL_LENGTH(N'dbo.TenantDatabases', N'DatabaseMode') IS NULL ALTER TABLE dbo.TenantDatabases ADD DatabaseMode NVARCHAR(10) NOT NULL CONSTRAINT DF_TenantDatabases_DatabaseMode DEFAULT (N'Automatic');
 IF COL_LENGTH(N'dbo.TenantDatabases', N'DbUser') IS NULL ALTER TABLE dbo.TenantDatabases ADD DbUser NVARCHAR(128) NULL;
 IF COL_LENGTH(N'dbo.TenantDatabases', N'DbPassword') IS NULL ALTER TABLE dbo.TenantDatabases ADD DbPassword NVARCHAR(500) NULL;
+IF COL_LENGTH(N'dbo.TenantDatabases', N'DbServer') IS NULL ALTER TABLE dbo.TenantDatabases ADD DbServer NVARCHAR(256) NULL;
 GO
 
 /* ------------------------------------------------------------------ 1c. devices each company signs in from (plan device limit) */
@@ -113,10 +114,12 @@ SELECT
     ISNULL(lv.MaxDevices, 0)                     AS MaxDevices,
     -- devices used in the last 30 days (see usp_TenantDevices_Register)
     (SELECT COUNT(*) FROM dbo.TenantDevices dv WHERE dv.TenantId = t.TenantId AND dv.LastSeenDate >= DATEADD(DAY, -30, SYSUTCDATETIME())) AS DeviceCount,
-    -- Manual databases with their own SQL user: the Business Panel opens the database with this user.
-    -- DbPassword is encrypted (key: MultiTenant:CredentialKey = the Admin Panel's TenantDatabase:CredentialKey).
-    CASE WHEN d.DatabaseMode = N'Manual' THEN NULLIF(LTRIM(RTRIM(d.DbUser)), N'') END AS DbUser,
-    CASE WHEN d.DatabaseMode = N'Manual' AND NULLIF(LTRIM(RTRIM(d.DbUser)), N'') IS NOT NULL THEN d.DbPassword END AS DbPassword
+    -- The company's own SQL user (Manual = made in Plesk; Automatic = made by the provisioning login): the Business
+    -- Panel opens the database with this user. DbPassword is encrypted (key: MultiTenant:CredentialKey = the Admin
+    -- Panel's TenantDatabase:CredentialKey). DbServer = another SQL Server (NULL = the Business Panel's own server).
+    NULLIF(LTRIM(RTRIM(d.DbUser)), N'') AS DbUser,
+    CASE WHEN NULLIF(LTRIM(RTRIM(d.DbUser)), N'') IS NOT NULL THEN d.DbPassword END AS DbPassword,
+    NULLIF(LTRIM(RTRIM(d.DbServer)), N'') AS DbServer
 FROM dbo.Tenants t
 LEFT JOIN dbo.TenantDatabases d ON d.TenantId = t.TenantId
 OUTER APPLY (SELECT COUNT(*) AS LicenseCount FROM dbo.Licenses x WHERE x.TenantId = t.TenantId) l

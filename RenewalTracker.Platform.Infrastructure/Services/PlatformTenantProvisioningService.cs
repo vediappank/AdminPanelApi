@@ -331,10 +331,11 @@ ORDER BY t.TenantId;";
     private static TenantSettings SettingsOf(ProvisionTenantDto dto) => new(dto.DateFormat, dto.TimeZone, dto.Currency);
 
     private static TenantDatabaseOptions? DatabaseOf(ProvisionTenantDto dto) =>
-        string.IsNullOrWhiteSpace(dto.DatabaseMode) && string.IsNullOrWhiteSpace(dto.DatabaseName) && string.IsNullOrWhiteSpace(dto.DbUser)
+        string.IsNullOrWhiteSpace(dto.DatabaseMode) && string.IsNullOrWhiteSpace(dto.DatabaseName) && string.IsNullOrWhiteSpace(dto.DbUser) && string.IsNullOrWhiteSpace(dto.DbServer)
             ? null
             : new TenantDatabaseOptions(dto.DatabaseMode, dto.DatabaseName,
-                string.IsNullOrWhiteSpace(dto.DbUser) ? null : dto.DbUser, string.IsNullOrEmpty(dto.DbPassword) ? null : dto.DbPassword);
+                string.IsNullOrWhiteSpace(dto.DbUser) ? null : dto.DbUser, string.IsNullOrEmpty(dto.DbPassword) ? null : dto.DbPassword,
+                dto.DbServer == null ? null : dto.DbServer.Trim());
 
     private static TenantOwnerLogin? OwnerOf(ProvisionTenantDto dto) =>
         string.IsNullOrWhiteSpace(dto.AdminEmail) || string.IsNullOrEmpty(dto.AdminPassword)
