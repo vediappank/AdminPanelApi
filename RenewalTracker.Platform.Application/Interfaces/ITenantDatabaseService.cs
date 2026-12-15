@@ -58,6 +58,12 @@ public interface ITenantDatabaseService
 
     /// <summary>Manual setup: can the database be opened on that server with that user, and is the user its owner?
     /// tenantId (optional) = use the saved password when none is entered for the same user.</summary>
+    /// <summary>Turns on the branch filter that was left out because the database user was not the owner.</summary>
+    Task<TenantDatabaseRunResult> EnableBranchFilterAsync(int tenantId, CancellationToken ct = default);
+
+    /// <summary>Branch filter on/off, whether the user may turn it on, and how many branches - null = unknown / not set up yet.</summary>
+    Task<BranchFilterStatus?> GetBranchFilterStatusAsync(int tenantId, CancellationToken ct = default);
+
     Task<ConnectionTestResult> TestConnectionAsync(int? tenantId, TenantDatabaseOptions candidate, CancellationToken ct = default);
 
     /// <summary>Runs EnsureUpToDateAsync for every tenant whose database is enabled (used by the background worker).
@@ -143,8 +149,12 @@ public static class TenantDatabaseModes
 /// <summary>DbServer: Manual only - another SQL Server (null = keep, "" = the Admin Panel's own server).</summary>
 public record TenantDatabaseOptions(string? Mode, string? DatabaseName, string? DbUser = null, string? DbPassword = null, string? DbServer = null);
 
+/// <summary>Branch filter (row-level security): On, Owner = the database user may turn it on, Branches = how many.</summary>
+public record BranchFilterStatus(bool On, bool Owner, int Branches);
+
 /// <summary>One line of Test connection: what was checked, passed or not, and what to do.</summary>
-public record ConnectionCheck(string Name, bool Ok, string Detail);
+/// <summary>Warning = not OK but not blocking (e.g. not the owner: set up without the branch filter).</summary>
+public record ConnectionCheck(string Name, bool Ok, string Detail, bool Warning = false);
 
 /// <summary>Test connection result: Ok = every check passed (the setup can be run).</summary>
 public record ConnectionTestResult(bool Ok, string Server, bool SameServer, List<ConnectionCheck> Checks);

@@ -644,7 +644,7 @@ COMMIT;", conn);
         var checks = new List<ConnectionCheck>();
         var server = OtherServerOrNull(candidate.DbServer);
         var shown = server ?? AdminServer;
-        ConnectionTestResult Done() => new(checks.Count > 0 && checks.All(c => c.Ok), shown, server == null, checks);
+        ConnectionTestResult Done() => new(checks.Count > 0 && checks.All(c => c.Ok || c.Warning), shown, server == null, checks);
 
         if (DbServerError(candidate.DbServer) is string serverError) { checks.Add(new("Server", false, serverError)); return Done(); }
         var database = candidate.DatabaseName?.Trim() ?? string.Empty;
@@ -690,8 +690,9 @@ COMMIT;", conn);
             var owner = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) == 1;
             checks.Add(owner
                 ? new("Owner rights", true, $"{who} is the owner (db_owner) - all scripts, including the branch filter, can run.")
-                : new("Owner rights", false, $"{who} can open {database} but is not its owner. In Plesk open Databases > {database} > User Management and " +
-                      $"give it full access (db_owner) - or in SSMS: USE [{database}]; ALTER ROLE db_owner ADD MEMBER [{user ?? "the user"}];"));
+                : new("Owner rights", false, $"{who} is not the owner of {database}, so it is set up WITHOUT the branch filter - users of one branch " +
+                      $"will see the other branches' customers (no difference with one branch). You can continue. Later: have the SQL Server " +
+                      $"administrator run USE [{database}]; ALTER ROLE db_owner ADD MEMBER [{user ?? "the user"}]; and click Turn on branch filter.", Warning: true));
         }
         catch (SqlException ex) when (ex.Number == 18456)
         {
@@ -1366,26 +1367,43 @@ WHERE t.schema_id = 1 GROUP BY t.name;";
     private static string ForServerVersion(string sql, int serverMajor) =>
         serverMajor < 15 ? SequentialKeyOption.Replace(sql, string.Empty) : sql;
 
+    /// <summary>The steps of scripts 037, 050 and 051 that create / change / drop the branch filter (row-level security).</summary>
+    private static readonly Regex NoExecStep = new(@"\bSET\s+NOEXEC\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex BranchFilterStep = new(@"\b(CREATE|ALTER|DROP)\s+SECURITY\s+POLICY\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     /// <summary>
-    /// Scripts 037, 050 and 051 build the branch filter (row-level security), which needs the ALTER ANY SECURITY POLICY
-    /// permission (db_owner has it). Without it SQL Server cancels the whole script's transaction, and skipping the filter
-    /// would let branch users see every branch's customers - so stop first with what to do instead.
+    /// The branch filter needs db_owner (or ALTER ANY SECURITY POLICY). A Plesk "Read and Write" user does not have it:
+    /// then the filter steps are left out (everything else runs) and the company works without branch privacy until the
+    /// owner rights are given and the filter is turned on (EnableBranchFilterAsync - also automatic on the next run).
     /// </summary>
-    private async Task EnsureCanCreateBranchFilterAsync(SqlConnection conn, TenantDatabase reg, string sql, CancellationToken ct)
+    private static async Task<bool> CanCreateBranchFilterAsync(SqlConnection conn, SqlTransaction? tx, CancellationToken ct)
     {
-        if (sql.IndexOf("SECURITY POLICY", StringComparison.OrdinalIgnoreCase) < 0) return;
         await using var cmd = new SqlCommand(
             "SELECT CASE WHEN ISNULL(IS_ROLEMEMBER(N'db_owner'), 0) = 1 " +
-            "OR ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'ALTER ANY SECURITY POLICY'), 0) = 1 THEN 1 ELSE 0 END", conn);
-        if (Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) == 1) return;
+            "OR ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'ALTER ANY SECURITY POLICY'), 0) = 1 THEN 1 ELSE 0 END", conn, tx);
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) == 1;
+    }
 
-        var database = reg.DatabaseName;
+    private string BranchFilterOffText(TenantDatabase reg)
+    {
         var user = HasOwnLogin(reg) ? reg.DbUser : SqlLogin ?? "the API login";
-        throw new InvalidOperationException(
-            $"Database {database}: {WhoText(reg)} is not allowed to create the branch filter (needs db_owner, or the " +
-            $"ALTER ANY SECURITY POLICY permission). In Plesk open Databases > {database} > User Management and give {user} " +
-            $"full (db_owner) access - or have the SQL Server administrator run: USE [{database}]; ALTER ROLE db_owner ADD MEMBER [{user}]; " +
-            "- then click Run again. Nothing after the last finished script was changed.");
+        return $"Branch filter is OFF: {WhoText(reg)} is not the owner of {reg.DatabaseName}, so users of one branch can see the other " +
+               $"branches' customers (no difference for a company with one branch). Everything else is set up. To turn it on: have the " +
+               $"SQL Server administrator run USE [{reg.DatabaseName}]; ALTER ROLE db_owner ADD MEMBER [{user}]; - then click Turn on branch filter.";
+    }
+
+    /// <summary>Runs the batches of one script; without owner rights the branch-filter batches are left out (returns how many).</summary>
+    private static async Task<int> RunBatchesAsync(SqlConnection conn, SqlTransaction tx, string sql, int serverMajor, bool canFilter, CancellationToken ct)
+    {
+        var skipped = 0;
+        foreach (var batch in GoSplitter.Split(ForServerVersion(sql, serverMajor)).Select(b => b.Trim()).Where(b => b.Length > 0))
+        {
+            if (!canFilter && BranchFilterStep.IsMatch(batch)) { skipped++; continue; }
+            await using var cmd = new SqlCommand(batch, conn, tx) { CommandTimeout = 600 };
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        return skipped;
     }
 
     private async Task<ScriptRun> ApplyScriptsAsync(TenantDatabase reg, string kind, bool rerunChanged, bool forceAll, CancellationToken ct)
@@ -1398,6 +1416,8 @@ WHERE t.schema_id = 1 GROUP BY t.name;";
         await using var conn = new SqlConnection(TenantConnection(reg));
         await conn.OpenAsync(ct);
         var serverMajor = ServerMajorVersion(conn);
+        var canFilter = await CanCreateBranchFilterAsync(conn, null, ct);
+        var filterSkipped = 0;
         var done = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         await using (var read = new SqlCommand("SELECT ScriptName, Checksum FROM dbo.SchemaVersions WHERE Kind = @kind", conn))
         {
@@ -1422,16 +1442,11 @@ WHERE t.schema_id = 1 GROUP BY t.name;";
                 continue;
             }
 
-            await EnsureCanCreateBranchFilterAsync(conn, reg, sql, ct);
             await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
             try
             {
                 // The checksum is of the file as written; what runs is adapted to the server's version.
-                foreach (var batch in GoSplitter.Split(ForServerVersion(sql, serverMajor)).Select(b => b.Trim()).Where(b => b.Length > 0))
-                {
-                    await using var cmd = new SqlCommand(batch, conn, tx) { CommandTimeout = 600 };
-                    await cmd.ExecuteNonQueryAsync(ct);
-                }
+                filterSkipped += await RunBatchesAsync(conn, tx, sql, serverMajor, canFilter, ct);
                 await using var mark = new SqlCommand(
                     "MERGE dbo.SchemaVersions AS t USING (SELECT @n AS ScriptName) AS s ON t.ScriptName = s.ScriptName " +
                     "WHEN MATCHED THEN UPDATE SET Checksum = @c, Kind = @k, AppliedDate = SYSUTCDATETIME() " +
@@ -1449,6 +1464,20 @@ WHERE t.schema_id = 1 GROUP BY t.name;";
             }
             applied.Add($"{kind}/{name}");
             last = name;
+        }
+
+        if (kind == "Schema")
+        {
+            if (canFilter && await BranchFilterMissingAsync(conn, ct))
+            {
+                // Owner rights were given after the filter was left out - turn it on now.
+                var tables = await ReplayBranchFilterAsync(conn, serverMajor, ct);
+                warnings.Add($"Branch filter turned on ({tables} tables).");
+            }
+            else if (!canFilter && (filterSkipped > 0 || await BranchFilterMissingAsync(conn, ct)))
+            {
+                warnings.Add(BranchFilterOffText(reg));
+            }
         }
         return new ScriptRun(applied, last, warnings);
     }
@@ -1477,15 +1506,12 @@ WHERE t.schema_id = 1 GROUP BY t.name;";
         await conn.OpenAsync(ct);
         var serverMajor = ServerMajorVersion(conn);
 
-        await EnsureCanCreateBranchFilterAsync(conn, reg, sql, ct);
+        var canFilter = await CanCreateBranchFilterAsync(conn, null, ct);
+        var skippedSteps = 0;
         await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
         try
         {
-            foreach (var batch in GoSplitter.Split(ForServerVersion(sql, serverMajor)).Select(b => b.Trim()).Where(b => b.Length > 0))
-            {
-                await using var cmd = new SqlCommand(batch, conn, tx) { CommandTimeout = 600 };
-                await cmd.ExecuteNonQueryAsync(ct);
-            }
+            skippedSteps = await RunBatchesAsync(conn, tx, sql, serverMajor, canFilter, ct);
             await using var mark = new SqlCommand(
                 "MERGE dbo.SchemaVersions AS t USING (SELECT @n AS ScriptName) AS s ON t.ScriptName = s.ScriptName " +
                 "WHEN MATCHED THEN UPDATE SET Checksum = @c, Kind = @k, AppliedDate = SYSUTCDATETIME() " +
@@ -1501,7 +1527,131 @@ WHERE t.schema_id = 1 GROUP BY t.name;";
             await tx.RollbackAsync(ct);
             return new(false, $"{kind}/{name} failed: {ex.Message}");
         }
-        return new(true, $"{kind}/{name} ran and is marked applied.");
+        return new(true, $"{kind}/{name} ran and is marked applied." + (skippedSteps > 0 ? " " + BranchFilterOffText(reg) : ""));
+    }
+
+    // ------------------------------------------------------------------ branch filter
+
+    /// <summary>True when the setup has the branch-filter functions (script 037+) but the filter itself is not there.</summary>
+    private static async Task<bool> BranchFilterMissingAsync(SqlConnection conn, CancellationToken ct)
+    {
+        await using var cmd = new SqlCommand(
+            "SELECT CASE WHEN OBJECT_ID(N'dbo.fn_LocationAccess', N'IF') IS NOT NULL " +
+            "AND NOT EXISTS (SELECT 1 FROM sys.security_policies WHERE name = N'LocationPolicy') THEN 1 ELSE 0 END", conn);
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) == 1;
+    }
+
+    /// <summary>
+    /// Runs again only the branch-filter steps of the scripts already applied, in their order (037 creates it, 050 rebuilds
+    /// it over every list, 051 adds the staff documents) - the same end state as a normal run by an owner. One transaction:
+    /// all or nothing. Returns the number of filtered tables.
+    /// </summary>
+    private async Task<int> ReplayBranchFilterAsync(SqlConnection conn, int serverMajor, CancellationToken ct)
+    {
+        var applied = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using (var read = new SqlCommand("SELECT ScriptName FROM dbo.SchemaVersions WHERE Kind = N'Schema'", conn))
+        await using (var r = await read.ExecuteReaderAsync(ct))
+            while (await r.ReadAsync(ct)) applied.Add(r.GetString(0));
+
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
+        try
+        {
+            foreach (var file in ScriptFiles("Schema"))
+            {
+                if (!applied.Contains(Path.GetFileName(file))) continue;
+                var sql = await File.ReadAllTextAsync(file, ct);
+                if (!BranchFilterStep.IsMatch(sql)) continue;
+                // the script's own re-run guard (SET NOEXEC ON - e.g. 037 once 050 is in) is kept, so it skips itself as it would
+                foreach (var batch in GoSplitter.Split(ForServerVersion(sql, serverMajor)).Select(b => b.Trim()).Where(b => b.Length > 0))
+                {
+                    if (!BranchFilterStep.IsMatch(batch) && !NoExecStep.IsMatch(batch)) continue;
+                    await using var cmd = new SqlCommand(batch, conn, tx) { CommandTimeout = 600 };
+                    await cmd.ExecuteNonQueryAsync(ct);
+                }
+                await using (var off = new SqlCommand("SET NOEXEC OFF;", conn, tx)) await off.ExecuteNonQueryAsync(ct);
+            }
+            await using var count = new SqlCommand(
+                "SELECT COUNT(DISTINCT sp.target_object_id) FROM sys.security_predicates sp JOIN sys.security_policies p ON p.object_id = sp.object_id " +
+                "WHERE p.name = N'LocationPolicy'", conn, tx);
+            var tables = Convert.ToInt32(await count.ExecuteScalarAsync(ct));
+            if (tables == 0) throw new InvalidOperationException("the branch filter was not created.");
+            await tx.CommitAsync(ct);
+            return tables;
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
+    }
+
+    public async Task<TenantDatabaseRunResult> EnableBranchFilterAsync(int tenantId, CancellationToken ct = default)
+    {
+        var reg = await _db.TenantDatabases.AsNoTracking().FirstOrDefaultAsync(r => r.TenantId == tenantId, ct);
+        if (reg == null) return new(false, "This company's database is not set up yet.");
+        await Gate.WaitAsync(ct);
+        try
+        {
+            await using var conn = new SqlConnection(TenantConnection(reg));
+            await conn.OpenAsync(ct);
+            if (!await CanCreateBranchFilterAsync(conn, null, ct))
+                return new(false, "Still not allowed. " + BranchFilterOffText(reg));
+            if (!await BranchFilterMissingAsync(conn, ct))
+            {
+                await using var on = new SqlCommand("SELECT COUNT(*) FROM sys.security_policies WHERE name = N'LocationPolicy'", conn);
+                return Convert.ToInt32(await on.ExecuteScalarAsync(ct)) == 1
+                    ? new(true, "The branch filter is already on.")
+                    : new(false, "The database setup is not finished yet - run the setup first.");
+            }
+            var tables = await ReplayBranchFilterAsync(conn, ServerMajorVersion(conn), ct);
+            await using (var clear = new SqlConnection(BaseConnectionString))
+            {
+                // the "Branch filter is OFF" note is part of the last run's warnings - take it away now
+                await clear.OpenAsync(ct);
+                await using var cmd = new SqlCommand("UPDATE dbo.TenantDatabases SET LastError = NULL WHERE TenantId = @t AND LastError LIKE N'Branch filter is OFF%'", clear);
+                cmd.Parameters.AddWithValue("@t", tenantId);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+            _logger.LogInformation("Tenant {TenantId} database {Db}: branch filter turned on ({Tables} tables)", tenantId, reg.DatabaseName, tables);
+            return new(true, $"Branch filter turned on for {reg.DatabaseName} ({tables} tables). Each branch now sees only its own data.");
+        }
+        catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+        {
+            _logger.LogError(ex, "Tenant {TenantId}: turning on the branch filter failed", tenantId);
+            return new(false, $"The branch filter could not be turned on: {ex.Message}");
+        }
+        finally
+        {
+            Gate.Release();
+        }
+    }
+
+    public async Task<BranchFilterStatus?> GetBranchFilterStatusAsync(int tenantId, CancellationToken ct = default)
+    {
+        var reg = await _db.TenantDatabases.AsNoTracking().FirstOrDefaultAsync(r => r.TenantId == tenantId, ct);
+        if (reg == null || reg.ProvisioningStep < 2) return null;
+        try
+        {
+            await using var conn = new SqlConnection(TenantConnection(reg));
+            await conn.OpenAsync(ct);
+            await using var cmd = new SqlCommand(@"
+SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.security_policies WHERE name = N'LocationPolicy') THEN 1 ELSE 0 END,
+       CASE WHEN OBJECT_ID(N'dbo.fn_LocationAccess', N'IF') IS NOT NULL THEN 1 ELSE 0 END,
+       CASE WHEN OBJECT_ID(N'dbo.Branches', N'U') IS NOT NULL THEN (SELECT COUNT(*) FROM dbo.Branches) ELSE 0 END", conn);
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            if (!await r.ReadAsync(ct)) return null;
+            var on = r.GetInt32(0) == 1;
+            var built = r.GetInt32(1) == 1;
+            var branches = r.GetInt32(2);
+            await r.CloseAsync();
+            if (!built) return null;   // setup has not reached the branch scripts yet
+            var owner = await CanCreateBranchFilterAsync(conn, null, ct);
+            return new BranchFilterStatus(on, owner, branches);
+        }
+        catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     // ------------------------------------------------------------------ menus & role

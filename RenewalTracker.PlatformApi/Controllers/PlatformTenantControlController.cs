@@ -65,6 +65,10 @@ public class PlatformTenantControlController : ControllerBase
         public string? DbServer { get; set; }
         /// <summary>The Admin Panel's own SQL Server, shown as "Same server as the Admin Panel".</summary>
         public string? AdminServer { get; set; }
+        /// <summary>Branch filter on / off (null = not set up yet or unknown), whether the database user may turn it on, branches.</summary>
+        public bool? BranchFilterOn { get; set; }
+        public bool? BranchFilterOwner { get; set; }
+        public int? BranchCount { get; set; }
         public string? SchemaVersion { get; set; }
         public string? SeedVersion { get; set; }
         public DateTime? LastBackupDate { get; set; }
@@ -192,6 +196,11 @@ public class PlatformTenantControlController : ControllerBase
         /// <summary>Existing company (Complete / Retry provisioning); null on a brand-new company.</summary>
         public int? TenantId { get; set; }
     }
+
+    /// <summary>Turns on the branch filter that was left out because the database user was not the owner.</summary>
+    [HttpPost("database/branch-filter")]
+    public async Task<ActionResult<DatabaseActionResult>> EnableBranchFilter(int tenantId, CancellationToken ct)
+        => await RunAsync(tenantId, "BranchFilter", () => _databases.EnableBranchFilterAsync(tenantId, ct));
 
     /// <summary>Manual setup: server reachable, user signs in, database opens, user is its owner (db_owner).</summary>
     [HttpPost("~/api/platform/tenants/database-test")]
@@ -373,6 +382,7 @@ public class PlatformTenantControlController : ControllerBase
             // dbo.TenantDatabases not created yet - the background worker creates it on its first run.
         }
         var defaults = await _databases.GetDatabaseDefaultsAsync(tenant.TenantCode);
+        var filter = reg == null ? null : await _databases.GetBranchFilterStatusAsync(tenantId);
         return new TenantControlDto
         {
             TenantId = tenantId,
@@ -385,6 +395,9 @@ public class PlatformTenantControlController : ControllerBase
             CanStoreDbPassword = defaults.CanStoreDbPassword,
             ServerName = reg?.ServerName,
             DbServer = reg?.DbServer,
+            BranchFilterOn = filter?.On,
+            BranchFilterOwner = filter?.Owner,
+            BranchCount = filter?.Branches,
             AdminServer = defaults.AdminServer,
             SchemaVersion = reg?.SchemaVersion,
             SeedVersion = reg?.SeedVersion,
