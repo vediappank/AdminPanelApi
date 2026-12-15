@@ -2329,6 +2329,7 @@ SELECT c.name
         }
 
         string? last = null;
+        var notInTemplate = new List<string>();
         foreach (var table in TemplateTables)
         {
             var marker = "copy:" + table;
@@ -2337,9 +2338,10 @@ SELECT c.name
             // Columns present in both databases (computed / rowversion columns cannot be inserted).
             var templateColumns = new HashSet<string>(await ColumnsAsync(src, table), StringComparer.OrdinalIgnoreCase);
             var columns = (await ColumnsAsync(conn, table)).Where(templateColumns.Contains).ToList();
+            if (templateColumns.Count == 0) { notInTemplate.Add(table); continue; }
             if (columns.Count == 0)
             {
-                warnings.Add($"Master data {table}: table missing in {database} or {template} - skipped.");
+                warnings.Add($"Master data {table}: table missing in {database} - skipped.");
                 continue;
             }
 
@@ -2508,6 +2510,11 @@ SELECT i.index_id, c.name
                 warnings.Add($"Master data {table}: {ex.Message}");
             }
         }
+        if (notInTemplate.Count > 0)
+            warnings.Add((notInTemplate.Count == TemplateTables.Length
+                    ? $"Master data: the template database {template} has none of the master-data tables, or {LoginText} cannot read them"
+                    : $"Master data: {string.Join(", ", notInTemplate)} not found in the template database {template}, or {LoginText} cannot read them")
+                + $" - {database} keeps the default data from the setup scripts. To copy the template's own data, give {LoginText} read access to {template} and click Re-seed.");
         return new ScriptRun(applied, last, warnings);
     }
 
