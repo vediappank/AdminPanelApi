@@ -110,8 +110,11 @@ public class TenantDatabaseService : ITenantDatabaseService
     private static readonly Regex ValidDbUser = new(@"^[A-Za-z0-9_\-\.@]{1,128}$", RegexOptions.Compiled);
 
     /// <summary>True when this tenant database is opened with its own SQL user (Manual mode + user entered).</summary>
-    private static bool HasOwnLogin(TenantDatabase reg) =>
-        reg.DatabaseMode == TenantDatabaseModes.Manual && !string.IsNullOrWhiteSpace(reg.DbUser);
+    private static bool HasOwnLogin(TenantDatabase reg) => !string.IsNullOrWhiteSpace(reg.DbUser);
+
+    /// <summary>Automatic tenant whose own login was created by the provisioning login (Settings > Database server).</summary>
+    private static bool HasCreatedLogin(TenantDatabase reg) =>
+        reg.DatabaseMode == TenantDatabaseModes.Automatic && !string.IsNullOrWhiteSpace(reg.DbUser);
 
     /// <summary>Who opens the tenant database - for messages.</summary>
     private string WhoText(TenantDatabase reg) => HasOwnLogin(reg) ? $"database user {reg.DbUser}" : LoginText;
@@ -173,14 +176,14 @@ public class TenantDatabaseService : ITenantDatabaseService
     {
         var reg = await _db.TenantDatabases.FirstOrDefaultAsync(r => r.TenantId == tenantId, ct);
         if (reg == null || reg.ProvisioningStep <= StepDatabase) return new(false, "This tenant has no database yet.");
-        if (HasOwnLogin(reg))
+        if (HasOwnLogin(reg) && !HasCreatedLogin(reg))
             return new(false, $"{reg.DatabaseName} was created in Plesk with its own user - back it up in Plesk (Databases > {reg.DatabaseName} > Back Up).");
         try
         {
             var folder = (_config["TenantDatabase:BackupFolder"] ?? string.Empty).Trim();
             var file = $"{reg.DatabaseName}_{DateTime.Now:yyyyMMdd_HHmmss}.bak";
             var path = folder.Length > 0 ? Path.Combine(folder, file) : file;
-            await using var conn = new SqlConnection(ConnectionFor("master"));
+            await using var conn = new SqlConnection(HasCreatedLogin(reg) ? TenantConnection(reg) : ConnectionFor("master"));
             await conn.OpenAsync(ct);
             await using var cmd = new SqlCommand($"BACKUP DATABASE {Q(reg.DatabaseName)} TO DISK = @path WITH COPY_ONLY, INIT", conn) { CommandTimeout = 0 };
             cmd.Parameters.AddWithValue("@path", path);
@@ -398,11 +401,14 @@ public class TenantDatabaseService : ITenantDatabaseService
                 return $"Database name {name} is already used by another tenant.";
             reg.DatabaseName = name;
         }
+        var previousMode = reg.DatabaseMode;
         reg.DatabaseMode = mode;
 
-        // The database's own SQL user - Manual only; Automatic always uses the API's login.
+        // The database's own SQL user: Manual = entered here (Plesk user); Automatic = created by the provisioning
+        // login (Settings > Database server) and kept, or else the API's own login.
         if (mode == TenantDatabaseModes.Automatic)
         {
+            if (previousMode == TenantDatabaseModes.Automatic) return null;
             reg.DbUser = null;
             reg.DbPassword = null;
             return null;
@@ -945,7 +951,10 @@ WHERE t.schema_id = 1 GROUP BY t.name;";
             }
             else
             {
-                created = await CreateDatabaseAutomaticAsync(reg.DatabaseName, ct);
+                created = await new ProvisioningServerStore(_config).GetCredentialsAsync(ct) is { } provisioning
+                    ? await CreateWithProvisioningLoginAsync(reg, provisioning.Login, provisioning.Password, ct)
+                    : HasCreatedLogin(reg) ? false   // created earlier with a provisioning login that is switched off now
+                    : await CreateDatabaseAutomaticAsync(reg.DatabaseName, ct);
             }
             await EnsureVersionsTableAsync(reg, ct);
             await StepDoneAsync(reg, StepDatabase, t0,
@@ -1056,6 +1065,28 @@ WHERE t.schema_id = 1 GROUP BY t.name;";
     private static string ForServerVersion(string sql, int serverMajor) =>
         serverMajor < 15 ? SequentialKeyOption.Replace(sql, string.Empty) : sql;
 
+    /// <summary>
+    /// Scripts 037, 050 and 051 build the branch filter (row-level security), which needs the ALTER ANY SECURITY POLICY
+    /// permission (db_owner has it). Without it SQL Server cancels the whole script's transaction, and skipping the filter
+    /// would let branch users see every branch's customers - so stop first with what to do instead.
+    /// </summary>
+    private async Task EnsureCanCreateBranchFilterAsync(SqlConnection conn, TenantDatabase reg, string sql, CancellationToken ct)
+    {
+        if (sql.IndexOf("SECURITY POLICY", StringComparison.OrdinalIgnoreCase) < 0) return;
+        await using var cmd = new SqlCommand(
+            "SELECT CASE WHEN ISNULL(IS_ROLEMEMBER(N'db_owner'), 0) = 1 " +
+            "OR ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), N'DATABASE', N'ALTER ANY SECURITY POLICY'), 0) = 1 THEN 1 ELSE 0 END", conn);
+        if (Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) == 1) return;
+
+        var database = reg.DatabaseName;
+        var user = HasOwnLogin(reg) ? reg.DbUser : SqlLogin ?? "the API login";
+        throw new InvalidOperationException(
+            $"Database {database}: {WhoText(reg)} is not allowed to create the branch filter (needs db_owner, or the " +
+            $"ALTER ANY SECURITY POLICY permission). In Plesk open Databases > {database} > User Management and give {user} " +
+            $"full (db_owner) access - or have the SQL Server administrator run: USE [{database}]; ALTER ROLE db_owner ADD MEMBER [{user}]; " +
+            "- then click Run again. Nothing after the last finished script was changed.");
+    }
+
     private async Task<ScriptRun> ApplyScriptsAsync(TenantDatabase reg, string kind, bool rerunChanged, bool forceAll, CancellationToken ct)
     {
         var files = ScriptFiles(kind);
@@ -1090,6 +1121,7 @@ WHERE t.schema_id = 1 GROUP BY t.name;";
                 continue;
             }
 
+            await EnsureCanCreateBranchFilterAsync(conn, reg, sql, ct);
             await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
             try
             {
@@ -1144,6 +1176,7 @@ WHERE t.schema_id = 1 GROUP BY t.name;";
         await conn.OpenAsync(ct);
         var serverMajor = ServerMajorVersion(conn);
 
+        await EnsureCanCreateBranchFilterAsync(conn, reg, sql, ct);
         await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
         try
         {
@@ -2071,6 +2104,89 @@ SELECT i.index_id, c.name
         await using var cmd = new SqlCommand($"IF DB_ID(@n) IS NULL BEGIN CREATE DATABASE {Q(database)}; SELECT 1; END ELSE SELECT 0;", conn) { CommandTimeout = 600 };
         cmd.Parameters.AddWithValue("@n", database);
         return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) == 1;
+    }
+
+    /// <summary>
+    /// Automatic mode with a provisioning login (Settings > Database server): creates the database, then the tenant's own
+    /// SQL login (generated password, saved encrypted) as owner of this database only - so every later step, the branch
+    /// filter included, and the Business Panel API open it with that login. Safe to run again: an existing login keeps its
+    /// saved password, or gets a new one when none is saved. True when the database was created now.
+    /// </summary>
+    private async Task<bool> CreateWithProvisioningLoginAsync(TenantDatabase reg, string provLogin, string provPassword, CancellationToken ct)
+    {
+        if (CredentialKey.Length == 0)
+            throw new InvalidOperationException("TenantDatabase:CredentialKey is not set in the Admin Panel API's settings - it is needed to save " +
+                "the new database login's password (encrypted). Add it (same value as MultiTenant:CredentialKey of the Business Panel API) and run again.");
+        var store = new ProvisioningServerStore(_config);
+        var database = reg.DatabaseName;
+        var login = string.IsNullOrWhiteSpace(reg.DbUser) ? database.ToLowerInvariant().Replace('-', '_') + "_app" : reg.DbUser.Trim();
+        string? password = null;
+        if (!string.IsNullOrEmpty(reg.DbPassword))
+        {
+            try { password = TenantDbSecret.Unprotect(reg.DbPassword, CredentialKey); }
+            catch (Exception ex) when (ex is CryptographicException or FormatException) { password = null; }
+        }
+        var newPassword = password == null;
+        password ??= GeneratePassword();
+        static string Lit(string s) => "N'" + s.Replace("'", "''") + "'";
+
+        bool created;
+        try
+        {
+            await using (var master = new SqlConnection(store.MasterConnection(provLogin, provPassword)))
+            {
+                await master.OpenAsync(ct);
+                await using var cmd = new SqlCommand($@"
+DECLARE @created BIT = 0;
+IF DB_ID(@db) IS NULL BEGIN CREATE DATABASE {Q(database)}; SET @created = 1; END;
+IF SUSER_ID(@login) IS NULL
+    CREATE LOGIN {Q(login)} WITH PASSWORD = {Lit(password)}, DEFAULT_DATABASE = {Q(database)}, CHECK_EXPIRATION = OFF;
+ELSE IF @reset = 1
+    ALTER LOGIN {Q(login)} WITH PASSWORD = {Lit(password)};
+SELECT @created;", master) { CommandTimeout = 600 };
+                cmd.Parameters.AddWithValue("@db", database);
+                cmd.Parameters.AddWithValue("@login", login);
+                cmd.Parameters.AddWithValue("@reset", newPassword);
+                created = Convert.ToBoolean(await cmd.ExecuteScalarAsync(ct));
+            }
+            await using (var db = new SqlConnection(store.MasterConnection(provLogin, provPassword, database)))
+            {
+                await db.OpenAsync(ct);
+                await using var cmd = new SqlCommand($@"
+IF DATABASE_PRINCIPAL_ID(@login) IS NULL CREATE USER {Q(login)} FOR LOGIN {Q(login)};
+IF ISNULL(IS_ROLEMEMBER(N'db_owner', @login), 0) = 0 ALTER ROLE db_owner ADD MEMBER {Q(login)};", db);
+                cmd.Parameters.AddWithValue("@login", login);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+        }
+        catch (SqlException ex)
+        {
+            throw new InvalidOperationException(ex.Number == 18456
+                ? $"The provisioning login {provLogin} could not sign in - check it in Settings > Database server (Test connection)."
+                : $"Creating {database} and its login {login} with the provisioning login {provLogin} failed: {ex.Message} " +
+                  "Check Settings > Database server (Test connection). If the database already existed, the provisioning login must be its owner.", ex);
+        }
+
+        reg.DbUser = login;
+        if (newPassword) reg.DbPassword = TenantDbSecret.Protect(password, CredentialKey);
+        reg.ModifiedDate = DateTime.UtcNow;
+        await _db.SaveChangesAsync(ct);
+        return created;
+    }
+
+    /// <summary>32 characters with upper, lower, digit and symbol (meets SQL Server's password policy); no quotes.</summary>
+    private static string GeneratePassword()
+    {
+        const string upper = "ABCDEFGHJKLMNPQRSTUVWXYZ", lower = "abcdefghijkmnpqrstuvwxyz", digits = "23456789", symbols = "!#%*-_=+";
+        const string all = upper + lower + digits + symbols;
+        var chars = new char[32];
+        chars[0] = upper[RandomNumberGenerator.GetInt32(upper.Length)];
+        chars[1] = lower[RandomNumberGenerator.GetInt32(lower.Length)];
+        chars[2] = digits[RandomNumberGenerator.GetInt32(digits.Length)];
+        chars[3] = symbols[RandomNumberGenerator.GetInt32(symbols.Length)];
+        for (var i = 4; i < chars.Length; i++) chars[i] = all[RandomNumberGenerator.GetInt32(all.Length)];
+        RandomNumberGenerator.Shuffle(chars.AsSpan());
+        return new string(chars);
     }
 
     /// <summary>Automatic mode: CREATE DATABASE, with a clear message when the API's login is not allowed to.</summary>
