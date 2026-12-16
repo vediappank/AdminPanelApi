@@ -2363,6 +2363,81 @@ SELECT 1;", conn);
         }
     }
 
+    /// <summary>
+    /// Adds the template's menus the tenant does not have (by MenuKey), each under the same parent menu as in the
+    /// template (also matched by MenuKey), in one transaction. Menus the tenant already has are left as they are.
+    /// </summary>
+    private static async Task<int> CopyMenusByKeyAsync(SqlConnection src, SqlConnection conn, string template,
+        List<string> columns, CancellationToken ct)
+    {
+        var copied = columns.Where(c => !c.Equals("MenuItemId", StringComparison.OrdinalIgnoreCase)
+            && !c.Equals("ParentMenuItemId", StringComparison.OrdinalIgnoreCase)).ToList();
+        var list = string.Join(", ", copied.Select(Q));
+
+        var rows = new List<(int Id, string Key, int? Parent, object[] Values)>();
+        await using (var cmd = new SqlCommand($"SELECT MenuItemId, MenuKey, ParentMenuItemId, {list} FROM dbo.MenuItems WHERE MenuKey IS NOT NULL ORDER BY MenuItemId;", src))
+        await using (var r = await cmd.ExecuteReaderAsync(ct))
+            while (await r.ReadAsync(ct))
+            {
+                var values = new object[copied.Count];
+                for (var i = 0; i < values.Length; i++) values[i] = r.GetValue(i + 3);
+                rows.Add((r.GetInt32(0), r.GetString(1).Trim(), r.IsDBNull(2) ? null : r.GetInt32(2), values));
+            }
+
+        var have = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using (var cmd = new SqlCommand("SELECT MenuKey FROM dbo.MenuItems WHERE MenuKey IS NOT NULL;", conn))
+        await using (var r = await cmd.ExecuteReaderAsync(ct))
+            while (await r.ReadAsync(ct)) have.Add(r.GetString(0).Trim());
+
+        var missing = rows.Where(x => !have.Contains(x.Key)).ToList();
+        var keyById = rows.ToDictionary(x => x.Id, x => x.Key);
+
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
+        try
+        {
+            foreach (var row in missing)
+            {
+                var names = string.Join(", ", row.Values.Select((_, i) => "@p" + i));
+                await using var insert = new SqlCommand($"INSERT dbo.MenuItems ({list}) VALUES ({names});", conn, tx);
+                for (var i = 0; i < row.Values.Length; i++) insert.Parameters.AddWithValue("@p" + i, row.Values[i]);
+                await insert.ExecuteNonQueryAsync(ct);
+            }
+            // Added menus go under their template parent. So do menus the setup scripts made without a parent, when
+            // their group is one that was just added.
+            var added = new HashSet<string>(missing.Select(x => x.Key), StringComparer.OrdinalIgnoreCase);
+            foreach (var row in rows)
+            {
+                if (row.Parent is not int parentId || !keyById.TryGetValue(parentId, out var parentKey)) continue;
+                var isNew = added.Contains(row.Key);
+                if (!isNew && !added.Contains(parentKey)) continue;
+                await using var link = new SqlCommand(
+                    "UPDATE dbo.MenuItems SET ParentMenuItemId = (SELECT TOP (1) MenuItemId FROM dbo.MenuItems WHERE MenuKey = @parent ORDER BY MenuItemId) " +
+                    "WHERE MenuKey = @key" + (isNew ? ";" : " AND ParentMenuItemId IS NULL;"), conn, tx);
+                link.Parameters.AddWithValue("@key", row.Key);
+                link.Parameters.AddWithValue("@parent", parentKey);
+                await link.ExecuteNonQueryAsync(ct);
+            }
+
+            var checksum = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(template + "|menus-by-key")));
+            await using (var mark = new SqlCommand(
+                "MERGE dbo.SchemaVersions AS t USING (SELECT @n AS ScriptName) AS s ON t.ScriptName = s.ScriptName " +
+                "WHEN MATCHED THEN UPDATE SET Checksum = @c, Kind = N'Template', AppliedDate = SYSUTCDATETIME() " +
+                "WHEN NOT MATCHED THEN INSERT (ScriptName, Kind, Checksum, AppliedDate) VALUES (@n, N'Template', @c, SYSUTCDATETIME());", conn, tx))
+            {
+                mark.Parameters.AddWithValue("@n", "copy:MenuItems");
+                mark.Parameters.AddWithValue("@c", checksum);
+                await mark.ExecuteNonQueryAsync(ct);
+            }
+            await tx.CommitAsync(ct);
+            return missing.Count;
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
+    }
+
     private async Task<ScriptRun> CopyTemplateDataAsync(TenantDatabase reg, bool forceAll, CancellationToken ct)
     {
         var applied = new List<string>();
@@ -2447,6 +2522,25 @@ SELECT c.name
                 {
                     _logger.LogWarning(ex, "Copying roles from {Template} into {Db} failed", template, database);
                     warnings.Add($"Master data roles and permissions: {ex.Message}");
+                }
+                continue;
+            }
+
+            // Menus are matched by MenuKey: the two databases number their menus differently, so copying by ID skipped
+            // groups whose number was taken and left their pages under another menu.
+            if (table.Equals("MenuItems", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!forceAll && done.Contains(marker)) { last = marker; continue; }
+                try
+                {
+                    var menus = await CopyMenusByKeyAsync(src, conn, template, columns, ct);
+                    if (menus > 0) applied.Add($"MasterData/MenuItems ({menus} rows from {template})");
+                    last = marker;
+                }
+                catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+                {
+                    _logger.LogWarning(ex, "Copying menus from {Template} into {Db} failed", template, database);
+                    warnings.Add($"Master data MenuItems: {ex.Message}");
                 }
                 continue;
             }
