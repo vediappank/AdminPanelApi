@@ -236,7 +236,8 @@ IF OBJECT_ID(N'dbo.TenantUsers', N'U') IS NOT NULL DELETE dbo.TenantUsers WHERE 
 IF OBJECT_ID(N'dbo.TenantEnquirySettings', N'U') IS NOT NULL DELETE dbo.TenantEnquirySettings WHERE TenantId = @t;
 IF OBJECT_ID(N'dbo.TenantBrandingCache', N'U') IS NOT NULL DELETE dbo.TenantBrandingCache WHERE TenantId = @t;
 IF OBJECT_ID(N'dbo.PlatformEnquiryRouting', N'U') IS NOT NULL AND @code IS NOT NULL
-    DELETE dbo.PlatformEnquiryRouting WHERE TenantCode = @code;
+    -- one shared settings row: cleared, never deleted (deleting it stopped routing from being saved again)
+    UPDATE dbo.PlatformEnquiryRouting SET TenantCode = NULL, WebsiteFormApiKey = NULL, WebsiteChatApiKey = NULL, ModifiedDate = SYSUTCDATETIME() WHERE TenantCode = @code;
 -- dbo.TenantDatabases, TenantDevices, TenantMenuAssignments, TenantMessagingSettings and TenantProvisioningSteps go with
 -- the company (ON DELETE CASCADE).
 DELETE dbo.Tenants WHERE TenantId = @t;

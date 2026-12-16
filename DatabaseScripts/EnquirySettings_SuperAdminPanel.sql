@@ -141,6 +141,9 @@ BEGIN
     IF @TenantCode IS NOT NULL AND NOT EXISTS (SELECT 1 FROM dbo.Tenants WHERE TenantCode = @TenantCode)
         THROW 50404, 'Tenant not found.', 1;
 
+    IF NOT EXISTS (SELECT 1 FROM dbo.PlatformEnquiryRouting WHERE Id = 1)
+        INSERT dbo.PlatformEnquiryRouting (Id) VALUES (1);
+
     UPDATE dbo.PlatformEnquiryRouting
        SET TenantCode = ISNULL(@TenantCode, TenantCode),
            WebsiteFormApiKey = CASE WHEN @WebsiteFormApiKey IS NULL THEN WebsiteFormApiKey
