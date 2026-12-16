@@ -692,7 +692,7 @@ COMMIT;", conn);
                 ? new("Owner rights", true, $"{who} is the owner (db_owner) - all scripts, including the branch filter, can run.")
                 : new("Owner rights", false, $"{who} is not the owner of {database}, so it is set up WITHOUT the branch filter - users of one branch " +
                       $"will see the other branches' customers (no difference with one branch). You can continue. Later: have the SQL Server " +
-                      $"administrator run USE [{database}]; ALTER ROLE db_owner ADD MEMBER [{user ?? "the user"}]; and click Turn on branch filter.", Warning: true));
+                      $"administrator run USE [{database}]; ALTER ROLE db_owner ADD MEMBER [{user ?? "the user"}]; - the filter then turns on by itself.", Warning: true));
         }
         catch (SqlException ex) when (ex.Number == 18456)
         {
@@ -1390,7 +1390,7 @@ WHERE t.schema_id = 1 GROUP BY t.name;";
         var user = HasOwnLogin(reg) ? reg.DbUser : SqlLogin ?? "the API login";
         return $"Branch filter is OFF: {WhoText(reg)} is not the owner of {reg.DatabaseName}, so users of one branch can see the other " +
                $"branches' customers (no difference for a company with one branch). Everything else is set up. To turn it on: have the " +
-               $"SQL Server administrator run USE [{reg.DatabaseName}]; ALTER ROLE db_owner ADD MEMBER [{user}]; - then click Turn on branch filter.";
+               $"SQL Server administrator run USE [{reg.DatabaseName}]; ALTER ROLE db_owner ADD MEMBER [{user}]; - it then turns on by itself within about 10 minutes.";
     }
 
     /// <summary>Runs the batches of one script; without owner rights the branch-filter batches are left out (returns how many).</summary>
