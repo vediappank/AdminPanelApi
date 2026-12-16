@@ -2282,6 +2282,87 @@ SELECT 1;", conn);
     /// The template is read over the API's own connection and the rows are written over the tenant's
     /// connection - no cross-database query, so this also works when the tenant database has its own user.
     /// </summary>
+    /// <summary>
+    /// Adds the template's roles the tenant does not have (by name), each with its permissions, in one transaction.
+    /// Roles the tenant already has keep their own permissions. permissionColumns = MenuKey and the Can* columns
+    /// both databases have (empty = the template has no permissions table; only the roles are added).
+    /// </summary>
+    private static async Task<(int Roles, int Permissions)> CopyRolesByNameAsync(SqlConnection src, SqlConnection conn, string template,
+        List<string> permissionColumns, CancellationToken ct)
+    {
+        var roles = new List<(int Id, string Name, object Description, object Active)>();
+        await using (var cmd = new SqlCommand("SELECT RoleId, RoleName, Description, IsActive FROM dbo.Roles ORDER BY RoleId;", src))
+        await using (var r = await cmd.ExecuteReaderAsync(ct))
+            while (await r.ReadAsync(ct)) roles.Add((r.GetInt32(0), r.GetString(1), r.GetValue(2), r.GetValue(3)));
+
+        var columns = string.Join(", ", permissionColumns.Select(Q));
+        var permissions = new List<(int RoleId, object[] Values)>();
+        if (permissionColumns.Count > 0)
+        {
+            await using var cmd = new SqlCommand($"SELECT RoleId, {columns} FROM dbo.RolePermissions;", src);
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            while (await r.ReadAsync(ct))
+            {
+                var values = new object[permissionColumns.Count];
+                for (var i = 0; i < values.Length; i++) values[i] = r.GetValue(i + 1);
+                permissions.Add((r.GetInt32(0), values));
+            }
+        }
+
+        var have = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using (var cmd = new SqlCommand("SELECT RoleName FROM dbo.Roles;", conn))
+        await using (var r = await cmd.ExecuteReaderAsync(ct))
+            while (await r.ReadAsync(ct)) have.Add(r.GetString(0).Trim());
+
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
+        try
+        {
+            int addedRoles = 0, addedPermissions = 0;
+            foreach (var role in roles.Where(x => !have.Contains(x.Name.Trim())))
+            {
+                int newId;
+                await using (var insert = new SqlCommand(
+                    "INSERT dbo.Roles (RoleName, Description, IsActive) VALUES (@n, @d, @a); SELECT CAST(SCOPE_IDENTITY() AS INT);", conn, tx))
+                {
+                    insert.Parameters.AddWithValue("@n", role.Name);
+                    insert.Parameters.AddWithValue("@d", role.Description);
+                    insert.Parameters.AddWithValue("@a", role.Active);
+                    newId = Convert.ToInt32(await insert.ExecuteScalarAsync(ct));
+                }
+                addedRoles++;
+
+                foreach (var permission in permissions.Where(p => p.RoleId == role.Id))
+                {
+                    var names = string.Join(", ", permission.Values.Select((_, i) => "@p" + i));
+                    await using var insert = new SqlCommand($"INSERT dbo.RolePermissions (RoleId, {columns}) VALUES (@role, {names});", conn, tx);
+                    insert.Parameters.AddWithValue("@role", newId);
+                    for (var i = 0; i < permission.Values.Length; i++) insert.Parameters.AddWithValue("@p" + i, permission.Values[i]);
+                    addedPermissions += await insert.ExecuteNonQueryAsync(ct);
+                }
+            }
+
+            var checksum = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(template + "|roles-by-name")));
+            var markers = permissionColumns.Count > 0 ? new[] { "copy:Roles", "copy:RolePermissions" } : new[] { "copy:Roles" };
+            foreach (var marker in markers)
+            {
+                await using var mark = new SqlCommand(
+                    "MERGE dbo.SchemaVersions AS t USING (SELECT @n AS ScriptName) AS s ON t.ScriptName = s.ScriptName " +
+                    "WHEN MATCHED THEN UPDATE SET Checksum = @c, Kind = N'Template', AppliedDate = SYSUTCDATETIME() " +
+                    "WHEN NOT MATCHED THEN INSERT (ScriptName, Kind, Checksum, AppliedDate) VALUES (@n, N'Template', @c, SYSUTCDATETIME());", conn, tx);
+                mark.Parameters.AddWithValue("@n", marker);
+                mark.Parameters.AddWithValue("@c", checksum);
+                await mark.ExecuteNonQueryAsync(ct);
+            }
+            await tx.CommitAsync(ct);
+            return (addedRoles, addedPermissions);
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
+    }
+
     private async Task<ScriptRun> CopyTemplateDataAsync(TenantDatabase reg, bool forceAll, CancellationToken ct)
     {
         var applied = new List<string>();
@@ -2330,6 +2411,7 @@ SELECT c.name
 
         string? last = null;
         var notInTemplate = new List<string>();
+        var rolesHandled = false;
         foreach (var table in TemplateTables)
         {
             var marker = "copy:" + table;
@@ -2342,6 +2424,30 @@ SELECT c.name
             if (columns.Count == 0)
             {
                 warnings.Add($"Master data {table}: table missing in {database} - skipped.");
+                continue;
+            }
+
+            // Roles and their permissions are matched by role NAME (the two databases number their roles differently).
+            if (table.Equals("Roles", StringComparison.OrdinalIgnoreCase) || table.Equals("RolePermissions", StringComparison.OrdinalIgnoreCase))
+            {
+                if (rolesHandled) continue;
+                rolesHandled = true;
+                if (!forceAll && done.Contains("copy:Roles") && done.Contains("copy:RolePermissions")) { last = "copy:" + table; continue; }
+
+                var permissionColumns = new HashSet<string>(await ColumnsAsync(src, "RolePermissions"), StringComparer.OrdinalIgnoreCase);
+                var flags = (await ColumnsAsync(conn, "RolePermissions")).Where(c => permissionColumns.Contains(c)
+                    && !c.Equals("RolePermissionId", StringComparison.OrdinalIgnoreCase) && !c.Equals("RoleId", StringComparison.OrdinalIgnoreCase)).ToList();
+                try
+                {
+                    var (roles, permissions) = await CopyRolesByNameAsync(src, conn, template, flags, ct);
+                    if (roles > 0) applied.Add($"MasterData/Roles ({roles} roles, {permissions} permissions from {template})");
+                    last = "copy:" + table;
+                }
+                catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+                {
+                    _logger.LogWarning(ex, "Copying roles from {Template} into {Db} failed", template, database);
+                    warnings.Add($"Master data roles and permissions: {ex.Message}");
+                }
                 continue;
             }
 
