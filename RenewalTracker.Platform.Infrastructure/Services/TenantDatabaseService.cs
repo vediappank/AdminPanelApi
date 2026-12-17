@@ -2439,6 +2439,95 @@ SELECT 1;", conn);
         }
     }
 
+    /// <summary>
+    /// Default reminder rules (for example 30, 7 and 0 days before a renewal) for a new company. Categories and sub
+    /// categories are matched by name, since the two databases number them differently. Rules the company already has
+    /// are left alone. Only run for a new company: an existing one may have removed its rules on purpose, and rules send
+    /// e-mails to customers.
+    /// </summary>
+    private static async Task<int> CopyReminderRulesByNameAsync(SqlConnection src, SqlConnection conn, string template, CancellationToken ct)
+    {
+        await using (var exists = new SqlCommand("SELECT CASE WHEN OBJECT_ID(N'dbo.NotificationRules', N'U') IS NULL THEN 0 ELSE 1 END;", src))
+            if (Convert.ToInt32(await exists.ExecuteScalarAsync(ct)) == 0) return 0;
+
+        async Task<Dictionary<int, string>> NamesAsync(SqlConnection c, string sql)
+        {
+            var d = new Dictionary<int, string>();
+            await using var cmd = new SqlCommand(sql, c);
+            await using var r = await cmd.ExecuteReaderAsync(ct);
+            while (await r.ReadAsync(ct)) d[r.GetInt32(0)] = r.GetString(1).Trim().ToLowerInvariant();
+            return d;
+        }
+        const string CategorySql = "SELECT CategoryId, CategoryName FROM dbo.ServiceCategories;";
+        const string SubSql = "SELECT s.SubCategoryId, CONCAT(c.CategoryName, N'|', s.SubCategoryName) FROM dbo.ServiceSubCategories s JOIN dbo.ServiceCategories c ON c.CategoryId = s.CategoryId;";
+        var templateCategories = await NamesAsync(src, CategorySql);
+        var templateSubs = await NamesAsync(src, SubSql);
+        var myCategories = (await NamesAsync(conn, CategorySql)).GroupBy(x => x.Value).ToDictionary(g => g.Key, g => g.First().Key);
+        var mySubs = (await NamesAsync(conn, SubSql)).GroupBy(x => x.Value).ToDictionary(g => g.Key, g => g.First().Key);
+
+        var rules = new List<object?[]>();
+        await using (var cmd = new SqlCommand(
+            "SELECT CategoryId, SubCategoryId, DaysBefore, NotifyEmail, NotifyWhatsApp, NotifyInApp, ToCustomer, ToEmployee, Subject, Body, IsActive, ReminderDays FROM dbo.NotificationRules;", src))
+        await using (var r = await cmd.ExecuteReaderAsync(ct))
+            while (await r.ReadAsync(ct))
+            {
+                var values = new object?[12];
+                for (var i = 0; i < 12; i++) values[i] = r.IsDBNull(i) ? null : r.GetValue(i);
+                rules.Add(values);
+            }
+
+        var have = new HashSet<string>();
+        await using (var cmd = new SqlCommand("SELECT CategoryId, ISNULL(SubCategoryId, 0), DaysBefore FROM dbo.NotificationRules;", conn))
+        await using (var r = await cmd.ExecuteReaderAsync(ct))
+            while (await r.ReadAsync(ct)) have.Add($"{r.GetInt32(0)}|{r.GetInt32(1)}|{r.GetInt32(2)}");
+
+        var added = 0;
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
+        try
+        {
+            foreach (var v in rules)
+            {
+                if (!templateCategories.TryGetValue(Convert.ToInt32(v[0]), out var categoryName) || !myCategories.TryGetValue(categoryName, out var categoryId)) continue;
+                int? subId = null;
+                if (v[1] is not null)
+                {
+                    if (!templateSubs.TryGetValue(Convert.ToInt32(v[1]), out var subName) || !mySubs.TryGetValue(subName, out var found)) continue;
+                    subId = found;
+                }
+                if (!have.Add($"{categoryId}|{subId ?? 0}|{Convert.ToInt32(v[2])}")) continue;
+                await using var insert = new SqlCommand(@"
+INSERT dbo.NotificationRules (CategoryId, SubCategoryId, DaysBefore, NotifyEmail, NotifyWhatsApp, NotifyInApp, ToCustomer, ToEmployee, Subject, Body, IsActive, ReminderDays)
+VALUES (@c, @s, @d, @e, @w, @i, @tc, @te, @sub, @body, @a, @rd);", conn, tx);
+                insert.Parameters.AddWithValue("@c", categoryId);
+                insert.Parameters.AddWithValue("@s", (object?)subId ?? DBNull.Value);
+                insert.Parameters.AddWithValue("@d", v[2]!);
+                insert.Parameters.AddWithValue("@e", v[3]!); insert.Parameters.AddWithValue("@w", v[4]!); insert.Parameters.AddWithValue("@i", v[5]!);
+                insert.Parameters.AddWithValue("@tc", v[6]!); insert.Parameters.AddWithValue("@te", v[7]!);
+                insert.Parameters.AddWithValue("@sub", v[8] ?? DBNull.Value); insert.Parameters.AddWithValue("@body", v[9] ?? DBNull.Value);
+                insert.Parameters.AddWithValue("@a", v[10]!); insert.Parameters.AddWithValue("@rd", v[11] ?? DBNull.Value);
+                await insert.ExecuteNonQueryAsync(ct);
+                added++;
+            }
+            var checksum = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(template + "|rules-by-name")));
+            await using (var mark = new SqlCommand(
+                "MERGE dbo.SchemaVersions AS t USING (SELECT @n AS ScriptName) AS s ON t.ScriptName = s.ScriptName " +
+                "WHEN MATCHED THEN UPDATE SET Checksum = @c, Kind = N'Template', AppliedDate = SYSUTCDATETIME() " +
+                "WHEN NOT MATCHED THEN INSERT (ScriptName, Kind, Checksum, AppliedDate) VALUES (@n, N'Template', @c, SYSUTCDATETIME());", conn, tx))
+            {
+                mark.Parameters.AddWithValue("@n", "copy:NotificationRules");
+                mark.Parameters.AddWithValue("@c", checksum);
+                await mark.ExecuteNonQueryAsync(ct);
+            }
+            await tx.CommitAsync(ct);
+            return added;
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
+    }
+
     private async Task<ScriptRun> CopyTemplateDataAsync(TenantDatabase reg, bool forceAll, CancellationToken ct)
     {
         var applied = new List<string>();
@@ -2486,6 +2575,8 @@ SELECT c.name
         }
 
         string? last = null;
+        // A company the master data was never copied to is a new one: it also gets the default reminder rules.
+        var newCompany = !done.Contains("copy:ServiceCategories") && !done.Contains("copy:Services");
         var notInTemplate = new List<string>();
         var rolesHandled = false;
         foreach (var table in TemplateTables)
@@ -2709,6 +2800,19 @@ SELECT i.index_id, c.name
             {
                 _logger.LogWarning(ex, "Copying {Table} from {Template} into {Db} failed", table, template, database);
                 warnings.Add($"Master data {table}: {ex.Message}");
+            }
+        }
+        if (newCompany && !done.Contains("copy:NotificationRules"))
+        {
+            try
+            {
+                var rules = await CopyReminderRulesByNameAsync(src, conn, template, ct);
+                if (rules > 0) applied.Add($"MasterData/NotificationRules ({rules} rules from {template})");
+            }
+            catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+            {
+                _logger.LogWarning(ex, "Copying reminder rules from {Template} into {Db} failed", template, database);
+                warnings.Add($"Master data NotificationRules: {ex.Message}");
             }
         }
         if (notInTemplate.Count > 0)
