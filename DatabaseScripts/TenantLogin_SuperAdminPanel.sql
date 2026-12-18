@@ -14,6 +14,10 @@
     usp_TenantUsers_SyncFromTenantDatabases   fills TenantUsers from every tenant database's dbo.Users (run once now, then any time)
     usp_TenantUsers_CheckSync      lists differences between TenantUsers and the tenant databases
     dbo.TenantDevices              devices (browsers / phones) each company signs in from
+    dbo.PortalUsers                Customer Portal e-mail -> TenantId (one portal for every company)
+    usp_PortalUsers_Add / _Remove  Business Panel "Save portal access" (refuses an e-mail of another company: 50021)
+    usp_PortalLogin_FindByEmail    Customer Portal login: e-mail -> company, its database, status, licence
+    usp_PortalUsers_SyncFromTenantDatabases   fills PortalUsers from every tenant database's CustomerContacts
     usp_TenantDevices_Register     Business Panel login: records the device, refuses a new one over the plan's device limit
                                    (a device not used for 30 days no longer counts; the Admin Panel can remove one)
 
@@ -405,7 +409,142 @@ EXEC (N''GRANT EXECUTE TO '' + @ql);';
 END;
 GO
 
-/* ------------------------------------------------------------------ 7. permissions for the Business Panel API's SQL login
+/* ------------------------------------------------------------------ 7. Customer Portal logins (one portal for every company)
+   The Customer Portal API finds an employee's company from their portal e-mail. The Business Panel API adds the
+   e-mail when "Save portal access" turns access on, and removes it when access is turned off or the employee is
+   deactivated / deleted. A portal e-mail belongs to one company only (50021). Portal logins do not count toward
+   the plan's user limit. */
+IF OBJECT_ID(N'dbo.PortalUsers', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.PortalUsers
+    (
+        Email     NVARCHAR(200) NOT NULL CONSTRAINT PK_PortalUsers PRIMARY KEY,
+        TenantId  INT           NOT NULL,
+        CreatedOn DATETIME2(7)  NOT NULL CONSTRAINT DF_PortalUsers_CreatedOn DEFAULT (SYSUTCDATETIME()),
+        CONSTRAINT FK_PortalUsers_Tenants FOREIGN KEY (TenantId) REFERENCES dbo.Tenants (TenantId) ON DELETE CASCADE
+    );
+    CREATE INDEX IX_PortalUsers_TenantId ON dbo.PortalUsers (TenantId);
+    PRINT N'Created dbo.PortalUsers';
+END;
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_PortalUsers_Add
+    @TenantId INT,
+    @Email    NVARCHAR(200)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    DECLARE @e NVARCHAR(200) = LOWER(LTRIM(RTRIM(@Email)));
+    IF @e = N'' THROW 50010, N'E-mail is required.', 1;
+    IF NOT EXISTS (SELECT 1 FROM dbo.Tenants WHERE TenantId = @TenantId) THROW 50012, N'Company not found.', 1;
+
+    BEGIN TRANSACTION;
+    DECLARE @owner INT = (SELECT TenantId FROM dbo.PortalUsers WITH (UPDLOCK, HOLDLOCK) WHERE Email = @e);
+    IF @owner = @TenantId BEGIN COMMIT; RETURN; END;
+    IF @owner IS NOT NULL
+    BEGIN
+        ROLLBACK;
+        THROW 50021, N'This e-mail already signs in to the Customer Portal of another company. Use a different e-mail address.', 1;
+    END;
+    INSERT dbo.PortalUsers (Email, TenantId) VALUES (@e, @TenantId);
+    COMMIT;
+END;
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_PortalUsers_Remove
+    @TenantId INT,
+    @Email    NVARCHAR(200)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DELETE dbo.PortalUsers WHERE TenantId = @TenantId AND Email = LOWER(LTRIM(RTRIM(@Email)));
+END;
+GO
+
+CREATE OR ALTER PROCEDURE dbo.usp_PortalLogin_FindByEmail
+    @Email NVARCHAR(200)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT v.*
+    FROM dbo.PortalUsers u
+    JOIN dbo.vw_TenantLogin v ON v.TenantId = u.TenantId
+    WHERE u.Email = LOWER(LTRIM(RTRIM(@Email)));
+END;
+GO
+
+/* Fills dbo.PortalUsers from every tenant database's dbo.CustomerContacts (portal access on). Run once after
+   installing, then any time. An e-mail found in two companies is added to neither and listed, so staff can change one. */
+CREATE OR ALTER PROCEDURE dbo.usp_PortalUsers_SyncFromTenantDatabases
+    @TenantId INT = NULL      -- NULL = every tenant
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @result TABLE (TenantId INT, TenantCode NVARCHAR(50), DatabaseName SYSNAME NULL, Email NVARCHAR(200) NULL, Outcome NVARCHAR(150));
+    DECLARE @found  TABLE (TenantId INT, Email NVARCHAR(200));
+    DECLARE @tid INT, @code NVARCHAR(50), @db SYSNAME, @sql NVARCHAR(MAX);
+
+    DECLARE c CURSOR LOCAL FAST_FORWARD FOR
+        SELECT TenantId, TenantCode, DatabaseName FROM dbo.vw_TenantLogin
+        WHERE DatabaseName IS NOT NULL AND (@TenantId IS NULL OR TenantId = @TenantId);
+    OPEN c; FETCH NEXT FROM c INTO @tid, @code, @db;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        IF DB_ID(@db) IS NULL
+            INSERT @result VALUES (@tid, @code, @db, NULL, N'Database not found');
+        ELSE
+        BEGIN
+            DECLARE @emails TABLE (Email NVARCHAR(200));
+            DELETE @emails;
+            DECLARE @hasCol INT = NULL;
+            SET @sql = N'SELECT @h = COL_LENGTH(@t, N''PortalLoginEmail'');';
+            DECLARE @tbl NVARCHAR(400) = QUOTENAME(@db) + N'.dbo.CustomerContacts';
+            EXEC sys.sp_executesql @sql, N'@t NVARCHAR(400), @h INT OUTPUT', @t = @tbl, @h = @hasCol OUTPUT;
+            SET @sql = N'SELECT DISTINCT LOWER(LTRIM(RTRIM(PortalLoginEmail))) FROM ' + @tbl + N'
+                WHERE PortalAccessEnabled = 1 AND IsActive = 1 AND PortalLoginEmail IS NOT NULL AND LTRIM(RTRIM(PortalLoginEmail)) <> N''''';
+            BEGIN TRY
+                IF @hasCol IS NOT NULL INSERT @emails EXEC sys.sp_executesql @sql;
+                INSERT @found SELECT @tid, Email FROM @emails;
+            END TRY
+            BEGIN CATCH
+                INSERT @result VALUES (@tid, @code, @db, NULL, LEFT(N'Failed: ' + ERROR_MESSAGE(), 150));
+            END CATCH;
+        END;
+        FETCH NEXT FROM c INTO @tid, @code, @db;
+    END;
+    CLOSE c; DEALLOCATE c;
+
+    -- the same e-mail in two companies (in the databases, or already registered to another company): add neither
+    ;WITH clash AS (
+        SELECT f.Email FROM @found f GROUP BY f.Email HAVING COUNT(DISTINCT f.TenantId) > 1
+        UNION
+        SELECT f.Email FROM @found f JOIN dbo.PortalUsers p ON p.Email = f.Email AND p.TenantId <> f.TenantId)
+    INSERT @result
+    SELECT f.TenantId, t.TenantCode, NULL, f.Email, N'Used by more than one company - not added; change one of them'
+    FROM @found f JOIN clash x ON x.Email = f.Email JOIN dbo.Tenants t ON t.TenantId = f.TenantId;
+
+    INSERT @result
+    SELECT f.TenantId, t.TenantCode, NULL, f.Email, N'Already there'
+    FROM @found f JOIN dbo.Tenants t ON t.TenantId = f.TenantId
+    WHERE EXISTS (SELECT 1 FROM dbo.PortalUsers p WHERE p.Email = f.Email AND p.TenantId = f.TenantId)
+      AND NOT EXISTS (SELECT 1 FROM @result r WHERE r.Email = f.Email);
+
+    INSERT dbo.PortalUsers (Email, TenantId)
+    SELECT f.Email, f.TenantId FROM @found f
+    WHERE NOT EXISTS (SELECT 1 FROM @result r WHERE r.Email = f.Email)
+      AND NOT EXISTS (SELECT 1 FROM dbo.PortalUsers p WHERE p.Email = f.Email);
+
+    INSERT @result
+    SELECT f.TenantId, t.TenantCode, NULL, f.Email, N'Added'
+    FROM @found f JOIN dbo.Tenants t ON t.TenantId = f.TenantId
+    WHERE NOT EXISTS (SELECT 1 FROM @result r WHERE r.Email = f.Email);
+
+    SELECT * FROM @result ORDER BY TenantCode, Outcome, Email;
+END;
+GO
+
+/* ------------------------------------------------------------------ 8. permissions for the Business Panel API's SQL login
    The Business Panel API reads these procedures with its own SQL login. Put that login's name
    below (live server: the login in the Business API's ConnectionStrings:TenantDirectory).
    Leave it as is on your PC when the API uses Windows login (Trusted_Connection). */
@@ -418,12 +557,28 @@ BEGIN
     SELECT @g += N'GRANT EXECUTE ON dbo.' + QUOTENAME(p) + N' TO ' + QUOTENAME(@BusinessApiLogin) + N';'
     FROM (VALUES (N'usp_TenantLogin_FindByEmail'), (N'usp_TenantLogin_GetById'), (N'usp_TenantLogin_GetByCode'), (N'usp_TenantLogin_List'),
                  (N'usp_TenantUsers_Add'), (N'usp_TenantUsers_ChangeEmail'), (N'usp_TenantUsers_Remove'),
-                 (N'usp_TenantDevices_Register')) x(p);
+                 (N'usp_TenantDevices_Register'), (N'usp_PortalUsers_Add'), (N'usp_PortalUsers_Remove')) x(p);
     EXEC (@g);
     PRINT N'Granted the tenant login procedures to ' + @BusinessApiLogin;
 END
 ELSE
     PRINT N'SQL login ' + @BusinessApiLogin + N' not found on this server - no permissions granted (fine when the API uses Windows login).';
+GO
+/* Customer Portal API: its SQL login reads the portal login lookups (live server: the login in the portal API's
+   ConnectionStrings:SuperAdminPanel). Its access to the company databases: EXEC dbo.usp_TenantDatabases_GrantBusinessApiLogin N'<login>'; */
+DECLARE @PortalApiLogin SYSNAME = N'customerportal';
+IF SUSER_ID(@PortalApiLogin) IS NOT NULL
+BEGIN
+    DECLARE @pg NVARCHAR(MAX) = N'';
+    IF DATABASE_PRINCIPAL_ID(@PortalApiLogin) IS NULL
+        SET @pg += N'CREATE USER ' + QUOTENAME(@PortalApiLogin) + N' FOR LOGIN ' + QUOTENAME(@PortalApiLogin) + N';';
+    SET @pg += N'GRANT EXECUTE ON dbo.usp_PortalLogin_FindByEmail TO ' + QUOTENAME(@PortalApiLogin) + N';'
+             + N'GRANT EXECUTE ON dbo.usp_TenantLogin_GetById TO ' + QUOTENAME(@PortalApiLogin) + N';';
+    EXEC (@pg);
+    PRINT N'Granted the portal login procedures to ' + @PortalApiLogin;
+END
+ELSE
+    PRINT N'SQL login ' + @PortalApiLogin + N' not found on this server - no portal permissions granted (fine when the API uses Windows login).';
 GO
 SET NOEXEC OFF;
 GO
