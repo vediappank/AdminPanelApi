@@ -890,6 +890,59 @@ COMMIT;", conn);
         }
     }
 
+    // ---- default password for new Business Panel users (tenant script 060) ----
+
+    private const string DefaultPasswordHashKey = "Users.DefaultPasswordHash";
+
+    public async Task<TenantDefaultPassword> GetDefaultPasswordAsync(int tenantId, CancellationToken ct = default)
+    {
+        var (reg, unavailable) = await BrandingDatabaseAsync(tenantId, ct);
+        if (reg == null) return new(false, unavailable ?? "This tenant has no database yet.", false, null);
+        try
+        {
+            await using var conn = new SqlConnection(TenantConnection(reg));
+            await conn.OpenAsync(ct);
+            await using var cmd = new SqlCommand(
+                "SELECT TOP (1) ModifiedDate FROM dbo.ApplicationSettings WHERE SettingKey = @key AND IsActive = 1 AND NULLIF(SettingValue, N'') IS NOT NULL;", conn);
+            cmd.Parameters.Add("@key", System.Data.SqlDbType.NVarChar, 100).Value = DefaultPasswordHashKey;
+            var o = await cmd.ExecuteScalarAsync(ct);
+            return o is null ? new(true, null, false, null) : new(true, null, true, o is DBNull ? null : Convert.ToDateTime(o));
+        }
+        catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+        {
+            _logger.LogWarning(ex, "Default password of tenant {TenantId} could not be read", tenantId);
+            return new(false, $"{reg.DatabaseName} cannot be opened: {ex.Message}", false, null);
+        }
+    }
+
+    public async Task<TenantDatabaseRunResult> SetDefaultPasswordAsync(int tenantId, string? password, CancellationToken ct = default)
+    {
+        var clear = string.IsNullOrEmpty(password);
+        if (!clear)
+        {
+            if (password!.Length < 8) return new(false, "The default password needs at least 8 characters.");
+            if (password.Length > 100) return new(false, "The default password is too long (100 characters at most).");
+            if (!password.Any(char.IsLetter) || !password.Any(char.IsDigit)) return new(false, "Use letters and at least one digit in the default password.");
+        }
+        var (reg, unavailable) = await BrandingDatabaseAsync(tenantId, ct);
+        if (reg == null) return new(false, unavailable ?? "This tenant has no database yet.");
+        try
+        {
+            await using var conn = new SqlConnection(TenantConnection(reg));
+            await conn.OpenAsync(ct);
+            await UpsertSettingAsync(conn, DefaultPasswordHashKey, clear ? null : BCrypt.Net.BCrypt.HashPassword(password), ct);
+            _logger.LogInformation("Default password for new users of tenant {TenantId} {Action}", tenantId, clear ? "cleared" : "set");
+            return new(true, clear
+                ? "Default password cleared - a password must be typed for each new user."
+                : "Saved - new users added without a password get this one and must change it at their first sign-in.");
+        }
+        catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+        {
+            _logger.LogWarning(ex, "Default password of tenant {TenantId} could not be saved", tenantId);
+            return new(false, $"Could not save in {reg.DatabaseName}: {ex.Message}");
+        }
+    }
+
     /// <summary>Insert / update one tenant setting; a null value removes it.</summary>
     private static async Task UpsertSettingAsync(SqlConnection conn, string key, string? value, CancellationToken ct)
     {

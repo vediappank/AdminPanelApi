@@ -226,6 +226,32 @@ public class PlatformTenantControlController : ControllerBase
         return result.Success ? Ok(body) : BadRequest(body);
     }
 
+    /// <summary>Default password for new Business Panel users: set or not (the password itself is never sent back).</summary>
+    [HttpGet("default-password")]
+    public async Task<ActionResult<TenantDefaultPassword>> GetDefaultPassword(int tenantId, CancellationToken ct)
+    {
+        if (!await _db.Tenants.AnyAsync(t => t.TenantId == tenantId, ct)) return NotFound(new { message = "Tenant not found." });
+        return Ok(await _databases.GetDefaultPasswordAsync(tenantId, ct));
+    }
+
+    /// <summary>Sets the default password (empty = clear it). Only a hash is stored in the company database.</summary>
+    [HttpPut("default-password")]
+    public async Task<ActionResult<DefaultPasswordResult>> SetDefaultPassword(int tenantId, SetDefaultPasswordRequest request, CancellationToken ct)
+    {
+        if (!await _db.Tenants.AnyAsync(t => t.TenantId == tenantId, ct)) return NotFound(new { message = "Tenant not found." });
+        var result = await _databases.SetDefaultPasswordAsync(tenantId, request.Password, ct);
+        var body = new DefaultPasswordResult { Success = result.Success, Message = result.Message, Status = await _databases.GetDefaultPasswordAsync(tenantId, ct) };
+        return result.Success ? Ok(body) : BadRequest(body);
+    }
+
+    public sealed class SetDefaultPasswordRequest { public string? Password { get; set; } }
+    public sealed class DefaultPasswordResult
+    {
+        public bool Success { get; set; }
+        public string Message { get; set; } = string.Empty;
+        public TenantDefaultPassword? Status { get; set; }
+    }
+
     /// <summary>Tenants list: company name + whether a logo is set, for every tenant (logos via GET .../{id}/logo).</summary>
     [HttpGet("~/api/platform/tenants/branding-summary")]
     public async Task<ActionResult<List<TenantBrandingSummary>>> BrandingSummary(CancellationToken ct)

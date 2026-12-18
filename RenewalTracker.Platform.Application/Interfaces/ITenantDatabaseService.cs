@@ -83,6 +83,13 @@ public interface ITenantDatabaseService
     /// (tenant database dbo.ApplicationSettings "Tenant.Name" / "Tenant.Logo").</summary>
     Task<TenantBranding> GetBrandingAsync(int tenantId, CancellationToken ct = default);
 
+    /// <summary>Whether the company has a default password for new Business Panel users (never the password itself).</summary>
+    Task<TenantDefaultPassword> GetDefaultPasswordAsync(int tenantId, CancellationToken ct = default);
+
+    /// <summary>Sets (password) or clears (null / empty) the default password for new users: only its BCrypt hash is stored,
+    /// in the tenant database dbo.ApplicationSettings "Users.DefaultPasswordHash" (tenant script 060).</summary>
+    Task<TenantDatabaseRunResult> SetDefaultPasswordAsync(int tenantId, string? password, CancellationToken ct = default);
+
     /// <summary>Saves the name (empty = the tenant's name) and logo (data URL; empty = no logo, the Bliss Point logo is shown),
     /// and the PDF template of each document (classic / modern / elegant / minimal; null = keep).</summary>
     Task<TenantDatabaseRunResult> SetBrandingAsync(int tenantId, string? companyName, string? logoDataUrl, CancellationToken ct = default,
@@ -122,6 +129,9 @@ public record TenantBranchSave(string? Code, string? Name, string? Phone, string
 
 
 public record TenantDatabaseRunResult(bool Success, string Message);
+
+/// <summary>Default password for new users of one company: set or not, and when. The password itself is never returned.</summary>
+public record TenantDefaultPassword(bool Available, string? Message, bool IsSet, DateTime? SetUtc);
 
 /// <summary>One provisioning step: 0 registered ... 7 verified. Detail = what it did (e.g. "27 of 40 menus on").</summary>
 public record TenantProvisioningStepInfo(int StepNo, string StepName, DateTime? StartedDate, DateTime? CompletedDate, string? Detail);
