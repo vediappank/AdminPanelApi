@@ -29,6 +29,13 @@ public class PlatformLoginResponseDto
     public string Token { get; set; } = string.Empty;
     public DateTime ExpiresAtUtc { get; set; }
     public CurrentPlatformUserDto User { get; set; } = new();
+
+    /// <summary>True when the password was right and two-step sign-in is on: no Token yet; send the code with ChallengeToken to /platform-auth/2fa/verify.</summary>
+    public bool RequiresTwoFactor { get; set; }
+    public string? ChallengeToken { get; set; }
+    /// <summary>App or Email.</summary>
+    public string? TwoFactorMethod { get; set; }
+    public string? MaskedEmail { get; set; }
 }
 
 public class PlatformChangePasswordDto
