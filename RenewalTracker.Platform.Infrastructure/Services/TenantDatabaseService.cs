@@ -2338,11 +2338,14 @@ SELECT 1;", conn);
     /// </summary>
     /// <summary>
     /// Adds the template's roles the tenant does not have (by name), each with its permissions, in one transaction.
-    /// Roles the tenant already has keep their own permissions. permissionColumns = MenuKey and the Can* columns
-    /// both databases have (empty = the template has no permissions table; only the roles are added).
+    /// Roles the tenant already has keep their own permissions - except on a NEW company (topUpExisting): there the
+    /// roles the schema scripts created before the menus existed (Super Admin, Agent, Operations staff) had almost no
+    /// permissions, so they also get every template permission they lack (insert only, never changed or removed).
+    /// permissionColumns = MenuKey and the Can* columns both databases have (empty = the template has no permissions
+    /// table; only the roles are added).
     /// </summary>
     private static async Task<(int Roles, int Permissions)> CopyRolesByNameAsync(SqlConnection src, SqlConnection conn, string template,
-        List<string> permissionColumns, CancellationToken ct)
+        List<string> permissionColumns, bool topUpExisting, CancellationToken ct)
     {
         var roles = new List<(int Id, string Name, object Description, object Active)>();
         await using (var cmd = new SqlCommand("SELECT RoleId, RoleName, Description, IsActive FROM dbo.Roles ORDER BY RoleId;", src))
@@ -2363,16 +2366,17 @@ SELECT 1;", conn);
             }
         }
 
-        var have = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        await using (var cmd = new SqlCommand("SELECT RoleName FROM dbo.Roles;", conn))
+        var have = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        await using (var cmd = new SqlCommand("SELECT RoleName, RoleId FROM dbo.Roles;", conn))
         await using (var r = await cmd.ExecuteReaderAsync(ct))
-            while (await r.ReadAsync(ct)) have.Add(r.GetString(0).Trim());
+            while (await r.ReadAsync(ct)) have.TryAdd(r.GetString(0).Trim(), r.GetInt32(1));
+        var menuKeyIndex = permissionColumns.FindIndex(c => c.Equals("MenuKey", StringComparison.OrdinalIgnoreCase));
 
         await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
         try
         {
             int addedRoles = 0, addedPermissions = 0;
-            foreach (var role in roles.Where(x => !have.Contains(x.Name.Trim())))
+            foreach (var role in roles.Where(x => !have.ContainsKey(x.Name.Trim())))
             {
                 int newId;
                 await using (var insert = new SqlCommand(
@@ -2392,6 +2396,26 @@ SELECT 1;", conn);
                     insert.Parameters.AddWithValue("@role", newId);
                     for (var i = 0; i < permission.Values.Length; i++) insert.Parameters.AddWithValue("@p" + i, permission.Values[i]);
                     addedPermissions += await insert.ExecuteNonQueryAsync(ct);
+                }
+            }
+
+            // New company: the roles it already had (made by the schema scripts) get the template permissions they lack.
+            if (topUpExisting && menuKeyIndex >= 0)
+            {
+                var names = string.Join(", ", permissionColumns.Select((_, i) => "@p" + i));
+                foreach (var role in roles)
+                {
+                    if (!have.TryGetValue(role.Name.Trim(), out var tenantRoleId)) continue;
+                    foreach (var permission in permissions.Where(p => p.RoleId == role.Id))
+                    {
+                        await using var insert = new SqlCommand(
+                            $"IF NOT EXISTS (SELECT 1 FROM dbo.RolePermissions WHERE RoleId = @role AND MenuKey = @key) " +
+                            $"INSERT dbo.RolePermissions (RoleId, {columns}) VALUES (@role, {names});", conn, tx);
+                        insert.Parameters.AddWithValue("@role", tenantRoleId);
+                        insert.Parameters.AddWithValue("@key", permission.Values[menuKeyIndex]);
+                        for (var i = 0; i < permission.Values.Length; i++) insert.Parameters.AddWithValue("@p" + i, permission.Values[i]);
+                        addedPermissions += Math.Max(0, await insert.ExecuteNonQueryAsync(ct));
+                    }
                 }
             }
 
@@ -2659,7 +2683,7 @@ SELECT c.name
                     && !c.Equals("RolePermissionId", StringComparison.OrdinalIgnoreCase) && !c.Equals("RoleId", StringComparison.OrdinalIgnoreCase)).ToList();
                 try
                 {
-                    var (roles, permissions) = await CopyRolesByNameAsync(src, conn, template, flags, ct);
+                    var (roles, permissions) = await CopyRolesByNameAsync(src, conn, template, flags, newCompany && !done.Contains("copy:Roles"), ct);
                     if (roles > 0) applied.Add($"MasterData/Roles ({roles} roles, {permissions} permissions from {template})");
                     last = "copy:" + table;
                 }
